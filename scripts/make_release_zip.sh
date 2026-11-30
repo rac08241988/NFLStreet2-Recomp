@@ -27,5 +27,17 @@ if find "$STAGE" \( -iname '*.iso' -o -iname '*.ciso' -o -iname '*.gcm' -o -inam
 if find "$STAGE" -path '*/gen/*' | grep -q .; then echo "make_release_zip: generated code in pack" >&2; exit 1; fi
 [ "$(find "$STAGE" -maxdepth 1 -iname '*.exe' | wc -l)" -eq 1 ] || { echo "expected one top-level exe" >&2; exit 1; }
 OUT="$ROOT/dist/NFLStreet2-GCRecomp-windows-x64-v${VERSION}.zip"; rm -f "$OUT"
-(cd "$STAGE" && zip -qr9 "$OUT" .)
+python3 - "$STAGE" "$OUT" <<'PY'
+import os, sys, zipfile
+src, out = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+    for root, dirs, files in os.walk(src):
+        dirs.sort()
+        rel = os.path.relpath(root, src)
+        if rel != "." and not files and not dirs:
+            z.writestr(rel.replace(os.sep, "/") + "/", "")
+        for f in sorted(files):
+            full = os.path.join(root, f)
+            z.write(full, os.path.relpath(full, src))
+PY
 echo "wrote $OUT ($(du -h "$OUT" | cut -f1))"
