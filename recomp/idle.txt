@@ -1,0 +1,2 @@
+# SelectThread idle spin (waits for a runnable thread)
+8023DA78 SelectThread

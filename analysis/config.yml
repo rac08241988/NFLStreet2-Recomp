@@ -1,0 +1,50 @@
+object: "/workspace/gc-recomp/nflstreet2/gcn/work/main.dol"
+symbols: symbols.txt
+splits: splits.txt
+write_asm: false
+skip_cfa_ranges:
+  - start: .text:0x80004868
+    end: .text:0x80004AF0
+  - start: .text:0x80005510
+    end: .text:0x80005668
+  - start: .text:0x8000D2D0
+    end: .text:0x8000DCD8
+  - start: .text:0x8001BE84
+    end: .text:0x8001BF24
+  - start: .text:0x8001CDC8
+    end: .text:0x8001D0F4
+  - start: .text:0x8001E5CC
+    end: .text:0x8001E73C
+  - start: .text:0x80022F28
+    end: .text:0x80022FF0
+  - start: .text:0x800236BC
+    end: .text:0x8002373C
+  - start: .text:0x80023888
+    end: .text:0x800238A0
+  - start: .text:0x80023D90
+    end: .text:0x80023E08
+  - start: .text:0x80025DE8
+    end: .text:0x80025E00
+block_relocations:
+  - source: .text:0x80004868
+    end: .text:0x80004AF0
+  - source: .text:0x80005510
+    end: .text:0x80005668
+  - source: .text:0x8000D2D0
+    end: .text:0x8000DCD8
+  - source: .text:0x8001BE84
+    end: .text:0x8001BF24
+  - source: .text:0x8001CDC8
+    end: .text:0x8001D0F4
+  - source: .text:0x8001E5CC
+    end: .text:0x8001E73C
+  - source: .text:0x80022F28
+    end: .text:0x80022FF0
+  - source: .text:0x800236BC
+    end: .text:0x8002373C
+  - source: .text:0x80023888
+    end: .text:0x800238A0
+  - source: .text:0x80023D90
+    end: .text:0x80023E08
+  - source: .text:0x80025DE8
+    end: .text:0x80025E00

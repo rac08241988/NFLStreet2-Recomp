@@ -1,0 +1,15 @@
+# Game data and anything derived from it never goes in the repo.
+work/
+*.iso
+*.ciso
+*.gcm
+*.rvz
+*.dol
+*.raw
+tmp/
+build*/
+saves/
+*.exe
+*.wav
+*.png.bak
+dist/

@@ -1,0 +1,16 @@
+# Cross-compile Linux -> Windows x64 with llvm-mingw (ucrt). Not needed on Windows itself,
+# where MSVC or clang-cl builds straight from CMakeLists.txt.
+set(CMAKE_SYSTEM_NAME Windows)
+set(CMAKE_SYSTEM_PROCESSOR AMD64)
+set(LLVM_MINGW_ROOT "/workspace/gc-recomp/tools/llvm-mingw" CACHE PATH "llvm-mingw root")
+set(TRIPLE x86_64-w64-mingw32)
+set(CMAKE_C_COMPILER   ${LLVM_MINGW_ROOT}/bin/${TRIPLE}-clang)
+set(CMAKE_CXX_COMPILER ${LLVM_MINGW_ROOT}/bin/${TRIPLE}-clang++)
+set(CMAKE_RC_COMPILER  ${LLVM_MINGW_ROOT}/bin/${TRIPLE}-windres)
+set(CMAKE_AR           ${LLVM_MINGW_ROOT}/bin/llvm-ar)
+set(CMAKE_RANLIB       ${LLVM_MINGW_ROOT}/bin/llvm-ranlib)
+set(CMAKE_FIND_ROOT_PATH ${LLVM_MINGW_ROOT}/${TRIPLE})
+set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY BOTH)
+set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE BOTH)
+set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE BOTH)

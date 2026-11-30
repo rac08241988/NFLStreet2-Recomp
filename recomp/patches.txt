@@ -1,0 +1,14 @@
+# addr C statement
+# VMBASE DSI/ISI handlers end with OSLoadContext(exception ctx). Under gcn-recomp a DSI is
+# delivered synchronously from vm_translate, so instead restore the interrupted registers
+# from that context and return to the runtime, which retries the access.
+802462D8 { uint32_t x = c->r[30]; for (int i = 0; i < 32; i++) c->r[i] = LD32(x + 4*i); SET_CR(LD32(x + 0x80)); c->lr = LD32(x + 0x84); c->ctr = LD32(x + 0x88); uint32_t xe = LD32(x + 0x8C); c->xer_so = xe >> 31; c->xer_ov = (xe >> 30) & 1; c->xer_ca = (xe >> 29) & 1; c->xer_bc = xe & 0x7F; ST16(x + 0x1A2, LD16(x + 0x1A2) & ~2); c->msr = LD32(x + 0x19C); RET(); }
+80246474 { uint32_t x = c->r[31]; for (int i = 0; i < 32; i++) c->r[i] = LD32(x + 4*i); SET_CR(LD32(x + 0x80)); c->lr = LD32(x + 0x84); c->ctr = LD32(x + 0x88); uint32_t xe = LD32(x + 0x8C); c->xer_so = xe >> 31; c->xer_ov = (xe >> 30) & 1; c->xer_ca = (xe >> 29) & 1; c->xer_bc = xe & 0x7F; ST16(x + 0x1A2, LD16(x + 0x1A2) & ~2); c->msr = LD32(x + 0x19C); RET(); }
+# Keep external interrupts off while the VM fault handler runs (it is delivered synchronously).
+80246290 c->msr &= ~0x8000u; { uint32_t ea = (c->r[1] + (uint32_t)-736); ST32(ea, c->r[1]); c->r[1] = ea; }
+80246434 c->msr &= ~0x8000u; { uint32_t ea = (c->r[1] + (uint32_t)-736); ST32(ea, c->r[1]); c->r[1] = ea; }
+# EA movies (yuvrenderDoubleYLines / yuvrenderVP6YLines) decode each frame straight into the
+# XFB as YUYV through the redirected gather pipe; hand the finished frame to the renderer
+# (gcn_cpu_xfb_capture, added to gcn-recomp's render_gl.cpp), which shows it at the next present.
+801DB884 { extern void gcn_cpu_xfb_capture(uint32_t, uint32_t, uint32_t); uint32_t fb = c->r[9], pitch = c->r[6]; c->lr = 0x801DB888u; fn_801DB900(c); gcn_cpu_xfb_capture(fb, pitch, 0); }
+801DB8E8 { extern void gcn_cpu_xfb_capture(uint32_t, uint32_t, uint32_t); uint32_t fb = c->r[9], pitch = c->r[6]; c->lr = 0x801DB8ECu; fn_801DBEB4(c); gcn_cpu_xfb_capture(fb, pitch, 0); }

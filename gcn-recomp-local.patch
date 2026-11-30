@@ -1,0 +1,949 @@
+diff --git a/runtime/audio.cpp b/runtime/audio.cpp
+index c17b236..032cfd6 100644
+--- a/runtime/audio.cpp
++++ b/runtime/audio.cpp
+@@ -1,3 +1,4 @@
++#include <atomic>
+ // Host audio: mixes the AI DMA stream (32 kHz, from the AX HLE) with DVD streamed
+ // music (48 kHz DTK ADPCM read from the disc) into 48 kHz stereo.
+ //
+@@ -72,6 +73,10 @@ DtkState g_dtk;
+ // what it expects of it; only its samples are left out of the mix.
+ static bool g_music_muted;
+ void audio_mute_music(bool muted) { g_music_muted = muted; }
++// Master volume, 0..100, for a game project's settings menu. Applied after mixing.
++static std::atomic<int> g_master_volume{100};
++extern "C" void audio_set_master_volume(int pct) { g_master_volume = pct < 0 ? 0 : pct > 100 ? 100 : pct; }
++extern "C" int audio_master_volume() { return g_master_volume; }
+ std::mutex g_dtk_mutex;
+ 
+ static int16_t adp_decode(int32_t bits, int32_t q, int32_t& h1, int32_t& h2) {
+@@ -200,6 +205,8 @@ void audio_render(int16_t* out, int frames) {
+         }
+         ai_stream_advance(elapsed);
+     }
++    if (const int mv = g_master_volume; mv != 100)
++        for (int i = 0; i < 2 * frames; i++) out[i] = (int16_t)(out[i] * mv / 100);
+     audio_wav_capture(out, frames);
+     if (g_audio_tap) g_audio_tap(out, frames);
+ }
+diff --git a/runtime/cpu.cpp b/runtime/cpu.cpp
+index 6d27126..45d5f15 100644
+--- a/runtime/cpu.cpp
++++ b/runtime/cpu.cpp
+@@ -144,6 +144,7 @@ bool recomp_is_function(uint32_t addr) {
+     return !(addr & 3) && fn_lookup(addr) != nullptr;
+ }
+ 
++extern "C" bool gencode_call(CPU* c, uint32_t addr);
+ extern "C" void call_indirect(CPU* c, uint32_t addr) {
+     if (!(addr & 3)) {
+         RecompFn fn = fn_lookup(addr);
+@@ -156,6 +157,8 @@ extern "C" void call_indirect(CPU* c, uint32_t addr) {
+         canon = rels_canon(addr);
+         if (canon != addr && (fn = fn_lookup(canon))) { fn(c); return; }
+     }
++    // Code the game generated at run time (gencode.cpp).
++    if (gencode_call(c, addr)) return;
+     // GCN_RAM_DUMP=<path>: the guest RAM at this failure, for finding out what the code at
+     // `addr` is and where it came from.
+     if (const char* path = getenv("GCN_RAM_DUMP")) {
+diff --git a/runtime/gencode.cpp b/runtime/gencode.cpp
+new file mode 100644
+index 0000000..058a14d
+--- /dev/null
++++ b/runtime/gencode.cpp
+@@ -0,0 +1,183 @@
++// Code the game writes at run time.
++//
++// Some games generate PowerPC code into the heap and call it: EA's Tiburon engine (NFL
++// Street 2, and the TM material code of its siblings) builds a short routine per model that
++// calls the engine's own functions in a row with constants loaded by lis/ori. The
++// recompiler never saw that code, so call_indirect finds no function there and comes here,
++// and it is interpreted instruction by instruction. Calls out of it (bl, bctrl, blrl) to
++// code the recompiler did see run natively, so only the generated glue is interpreted.
++//
++// The integer, load/store and branch instructions such glue is made of are covered;
++// anything else stops with the instruction, so a game that needs more says which.
++#include "runtime.h"
++#include <cmath>
++#include <cstring>
++
++static inline int32_t sx16(uint32_t i) { return (int16_t)i; }
++
++static bool gen_bc_ok(CPU* c, uint32_t bo, uint32_t bi) {
++    bool ctr_ok = true;
++    if (!(bo & 4)) { c->ctr--; ctr_ok = ((bo & 2) != 0) == (c->ctr == 0); }
++    bool cond_ok = (bo & 16) || ((((c->cr[bi >> 2] >> (3 - (bi & 3))) & 1) != 0) == ((bo & 8) != 0));
++    return ctr_ok && cond_ok;
++}
++
++static inline bool in_ram(uint32_t a) { return a >= 0x80000000u && a < 0x80000000u + RAM_SIZE; }
++
++static void gen_call(CPU* c, uint32_t target, uint32_t ret);
++
++// Runs from pc until a blr to `exit_lr`, the caller's return address.
++static void gen_run(CPU* c, uint32_t pc, uint32_t exit_lr) {
++    static uint32_t s_logged;
++    if (s_logged++ < 4) LOG(LOG_CPU, "interpreting generated code at %08X", pc);
++    for (uint64_t steps = 0;; steps++) {
++        if (steps > 50000000ull) fatal("generated code at %08X: no return after 50M instructions", pc);
++        const uint32_t i = LD32(pc), op = i >> 26;
++        const uint32_t d = (i >> 21) & 31, a = (i >> 16) & 31, b = (i >> 11) & 31;
++        uint32_t next = pc + 4;
++        auto ra0 = [&]() { return a ? c->r[a] : 0u; };
++        switch (op) {
++        case 7: c->r[d] = (uint32_t)((int32_t)c->r[a] * sx16(i)); break;                       // mulli
++        case 8: { uint32_t v = (uint32_t)sx16(i); c->xer_ca = v >= c->r[a]; c->r[d] = v - c->r[a]; break; }  // subfic
++        case 10: c->cr[(i >> 23) & 7] = CMPU(c->r[a], i & 0xFFFF); break;                      // cmpli
++        case 11: c->cr[(i >> 23) & 7] = CMPS((int32_t)c->r[a], sx16(i)); break;                // cmpi
++        case 12: case 13: { uint32_t x = c->r[a], r = x + (uint32_t)sx16(i); c->xer_ca = r < x; c->r[d] = r;
++                            if (op == 13) c->cr[0] = CMPS((int32_t)r, 0); break; }            // addic(.)
++        case 14: c->r[d] = ra0() + (uint32_t)sx16(i); break;                                     // addi
++        case 15: c->r[d] = ra0() + (i << 16); break;                                             // addis
++        case 16: {                                                                               // bc
++            if (gen_bc_ok(c, d, a)) {
++                uint32_t t = (i & 2) ? (uint32_t)(int32_t)(int16_t)(i & 0xFFFC) : pc + (uint32_t)(int32_t)(int16_t)(i & 0xFFFC);
++                if (i & 1) { gen_call(c, t, next); break; }
++                next = t;
++            }
++            break;
++        }
++        case 18: {                                                                               // b
++            int32_t off = ((int32_t)(i << 6)) >> 6;
++            uint32_t t = (i & 2) ? (uint32_t)(off & ~3) : pc + (uint32_t)(off & ~3);
++            if (i & 1) { gen_call(c, t, next); break; }
++            if (recomp_is_function(t)) { call_indirect(c, t); return; }  // tail call
++            next = t;
++            break;
++        }
++        case 19: {
++            uint32_t xo = (i >> 1) & 0x3FF;
++            if (xo == 16 || xo == 528) {                                                         // bclr, bcctr
++                if (!gen_bc_ok(c, d, a)) break;
++                uint32_t t = (xo == 16 ? c->lr : c->ctr) & ~3u;
++                if (i & 1) { gen_call(c, t, next); break; }
++                if (xo == 16 && t == exit_lr) return;
++                if (recomp_is_function(t)) { call_indirect(c, t); return; }
++                next = t;
++            } else if (xo == 150 || xo == 0) {                                                  // isync, mcrf-ish no-op
++            } else if (xo == 193 || xo == 289 || xo == 449 || xo == 417 || xo == 225 || xo == 257 || xo == 129 || xo == 33) {
++                uint32_t ba = (i >> 16) & 31, bb = (i >> 11) & 31;
++                bool x = ((c->cr[ba >> 2] >> (3 - (ba & 3))) & 1), y = ((c->cr[bb >> 2] >> (3 - (bb & 3))) & 1), r = false;
++                switch (xo) { case 193: r = x ^ y; break; case 289: r = !(x ^ y); break; case 449: r = x | y; break;
++                              case 417: r = x | !y; break; case 225: r = !(x && y); break; case 257: r = x && y; break;
++                              case 129: r = x && !y; break; case 33: r = !(x || y); break; }
++                SET_CRB(d, r);
++            } else fatal("generated code at %08X: unsupported instruction %08X", pc, i);
++            break;
++        }
++        case 20: { uint32_t sh = b, mb = (i >> 6) & 31, me = (i >> 1) & 31;                     // rlwimi
++                   uint32_t m = (mb <= me) ? ((0xFFFFFFFFu >> mb) & (0xFFFFFFFFu << (31 - me))) : ((0xFFFFFFFFu >> mb) | (0xFFFFFFFFu << (31 - me)));
++                   c->r[a] = (ROTL(c->r[d], sh) & m) | (c->r[a] & ~m); if (i & 1) c->cr[0] = CMPS((int32_t)c->r[a], 0); break; }
++        case 21: { uint32_t sh = b, mb = (i >> 6) & 31, me = (i >> 1) & 31;                     // rlwinm
++                   uint32_t m = (mb <= me) ? ((0xFFFFFFFFu >> mb) & (0xFFFFFFFFu << (31 - me))) : ((0xFFFFFFFFu >> mb) | (0xFFFFFFFFu << (31 - me)));
++                   c->r[a] = ROTL(c->r[d], sh) & m; if (i & 1) c->cr[0] = CMPS((int32_t)c->r[a], 0); break; }
++        case 24: c->r[a] = c->r[d] | (i & 0xFFFF); break;
++        case 25: c->r[a] = c->r[d] | (i << 16); break;
++        case 26: c->r[a] = c->r[d] ^ (i & 0xFFFF); break;
++        case 27: c->r[a] = c->r[d] ^ (i << 16); break;
++        case 28: c->r[a] = c->r[d] & (i & 0xFFFF); c->cr[0] = CMPS((int32_t)c->r[a], 0); break;
++        case 29: c->r[a] = c->r[d] & (i << 16); c->cr[0] = CMPS((int32_t)c->r[a], 0); break;
++        case 31: {
++            uint32_t xo = (i >> 1) & 0x3FF, spr = ((i >> 16) & 31) | (((i >> 11) & 31) << 5);
++            uint32_t rb = c->r[b], rs = c->r[d];
++            bool rc = i & 1, setcr = true;
++            switch (xo) {
++            case 0: c->cr[(i >> 23) & 7] = CMPS((int32_t)c->r[a], (int32_t)rb); setcr = false; break;
++            case 32: c->cr[(i >> 23) & 7] = CMPU(c->r[a], rb); setcr = false; break;
++            case 266: c->r[d] = c->r[a] + rb; break;
++            case 40: c->r[d] = rb - c->r[a]; break;
++            case 104: c->r[d] = (uint32_t)(-(int32_t)c->r[a]); break;
++            case 235: c->r[d] = (uint32_t)((int32_t)c->r[a] * (int32_t)rb); break;
++            case 491: c->r[d] = rb ? (uint32_t)((int32_t)c->r[a] / (int32_t)rb) : 0; break;
++            case 459: c->r[d] = rb ? c->r[a] / rb : 0; break;
++            case 444: c->r[a] = rs | rb; break;
++            case 28: c->r[a] = rs & rb; break;
++            case 60: c->r[a] = rs & ~rb; break;
++            case 124: c->r[a] = ~(rs | rb); break;
++            case 316: c->r[a] = rs ^ rb; break;
++            case 24: c->r[a] = (rb & 32) ? 0 : rs << (rb & 31); break;
++            case 536: c->r[a] = (rb & 32) ? 0 : rs >> (rb & 31); break;
++            case 824: { uint32_t sh = b; int32_t v = (int32_t)rs; c->xer_ca = v < 0 && sh && (rs & ((1u << sh) - 1)); c->r[a] = (uint32_t)(v >> sh); break; }
++            case 922: c->r[a] = (uint32_t)(int32_t)(int16_t)rs; break;
++            case 954: c->r[a] = (uint32_t)(int32_t)(int8_t)rs; break;
++            case 19: c->r[d] = GET_CR(); setcr = false; break;
++            case 144: { uint32_t fxm = (i >> 12) & 0xFF; for (int f = 0; f < 8; f++) if (fxm & (0x80 >> f)) c->cr[f] = (rs >> (28 - 4 * f)) & 15; setcr = false; break; }
++            case 339: c->r[d] = spr == 8 ? c->lr : spr == 9 ? c->ctr : spr == 1 ? GET_XER() : hle_mfspr(c, spr); setcr = false; break;
++            case 467: if (spr == 8) c->lr = rs; else if (spr == 9) c->ctr = rs; else if (spr == 1) { SET_XER(rs); } else hle_mtspr(c, spr, rs); setcr = false; break;
++            case 23: c->r[d] = LD32(ra0() + rb); setcr = false; break;
++            case 151: ST32(ra0() + rb, rs); setcr = false; break;
++            case 87: c->r[d] = LD8(ra0() + rb); setcr = false; break;
++            case 215: ST8(ra0() + rb, rs); setcr = false; break;
++            case 279: c->r[d] = LD16(ra0() + rb); setcr = false; break;
++            case 407: ST16(ra0() + rb, rs); setcr = false; break;
++            case 54: case 86: case 246: case 278: case 470: case 598: case 854: case 982: case 1014: setcr = false; break;  // cache ops, sync
++            default: fatal("generated code at %08X: unsupported op 31 instruction %08X", pc, i);
++            }
++            if (rc && setcr) {
++                uint32_t res = (xo == 266 || xo == 40 || xo == 104 || xo == 235 || xo == 491 || xo == 459) ? c->r[d] : c->r[a];
++                c->cr[0] = CMPS((int32_t)res, 0);
++            }
++            break;
++        }
++        case 32: c->r[d] = LD32(ra0() + (uint32_t)sx16(i)); break;
++        case 33: { uint32_t ea = c->r[a] + (uint32_t)sx16(i); c->r[d] = LD32(ea); c->r[a] = ea; break; }
++        case 34: c->r[d] = LD8(ra0() + (uint32_t)sx16(i)); break;
++        case 35: { uint32_t ea = c->r[a] + (uint32_t)sx16(i); c->r[d] = LD8(ea); c->r[a] = ea; break; }
++        case 36: ST32(ra0() + (uint32_t)sx16(i), c->r[d]); break;
++        case 37: { uint32_t ea = c->r[a] + (uint32_t)sx16(i); ST32(ea, c->r[d]); c->r[a] = ea; break; }
++        case 38: ST8(ra0() + (uint32_t)sx16(i), c->r[d]); break;
++        case 39: { uint32_t ea = c->r[a] + (uint32_t)sx16(i); ST8(ea, c->r[d]); c->r[a] = ea; break; }
++        case 40: c->r[d] = LD16(ra0() + (uint32_t)sx16(i)); break;
++        case 41: { uint32_t ea = c->r[a] + (uint32_t)sx16(i); c->r[d] = LD16(ea); c->r[a] = ea; break; }
++        case 42: c->r[d] = (uint32_t)(int32_t)(int16_t)LD16(ra0() + (uint32_t)sx16(i)); break;
++        case 44: ST16(ra0() + (uint32_t)sx16(i), c->r[d]); break;
++        case 45: { uint32_t ea = c->r[a] + (uint32_t)sx16(i); ST16(ea, c->r[d]); c->r[a] = ea; break; }
++        case 46: { uint32_t ea = ra0() + (uint32_t)sx16(i); for (uint32_t r = d; r < 32; r++, ea += 4) c->r[r] = LD32(ea); break; }
++        case 47: { uint32_t ea = ra0() + (uint32_t)sx16(i); for (uint32_t r = d; r < 32; r++, ea += 4) ST32(ea, c->r[r]); break; }
++        case 48: c->f[d].d = LDF32(ra0() + (uint32_t)sx16(i)); c->ps1[d] = c->f[d].d; break;
++        case 50: c->f[d].u = LD64(ra0() + (uint32_t)sx16(i)); break;
++        case 52: STF32(ra0() + (uint32_t)sx16(i), c->f[d].d); break;
++        case 54: ST64(ra0() + (uint32_t)sx16(i), c->f[d].u); break;
++        case 63: {
++            uint32_t xo = (i >> 1) & 0x3FF;
++            if (xo == 72) { c->f[d] = c->f[b]; break; }                                          // fmr
++            fatal("generated code at %08X: unsupported FP instruction %08X", pc, i);
++        }
++        default: fatal("generated code at %08X: unsupported instruction %08X", pc, i);
++        }
++        pc = next;
++    }
++}
++
++static void gen_call(CPU* c, uint32_t target, uint32_t ret) {
++    c->lr = ret;
++    if (recomp_is_function(target) || !in_ram(target)) call_indirect(c, target);
++    else gen_run(c, target, ret);
++}
++
++// From call_indirect: true when addr is generated code, which has then been run.
++extern "C" bool gencode_call(CPU* c, uint32_t addr) {
++    if ((addr & 3) || !in_ram(addr)) return false;
++    // A routine in the heap that starts like code: stwu r1 or mflr r0 or a plain branch.
++    const uint32_t first = LD32(addr);
++    const uint32_t op = first >> 26;
++    if (!(op == 37 || first == 0x7C0802A6u || op == 18 || op == 14 || op == 15 || op == 32 || op == 36 || op == 31)) return false;
++    gen_run(c, addr, c->lr);
++    return true;
++}
+diff --git a/runtime/gx/cmd.cpp b/runtime/gx/cmd.cpp
+index 06a3d91..3064727 100644
+--- a/runtime/gx/cmd.cpp
++++ b/runtime/gx/cmd.cpp
+@@ -1,4 +1,5 @@
+ // GX FIFO command stream parser.
++#include <cstdlib>
+ #include "../runtime.h"
+ #include "gx.h"
+ #include "texture.h"
+@@ -185,6 +186,7 @@ static void load_bp(uint32_t w) {
+         break;
+     }
+     case 0x65: g_state.pixel_dirty = true; break;  // TLUT load: palette contents changed
++    case 0x63: g_state.pixel_dirty = true; break;  // TMEM preload: a preloaded map's texels changed
+     }
+     renderer_bp_write(reg, v);
+ }
+diff --git a/runtime/gx/render_gl.cpp b/runtime/gx/render_gl.cpp
+index 648e109..07738ca 100644
+--- a/runtime/gx/render_gl.cpp
++++ b/runtime/gx/render_gl.cpp
+@@ -9,6 +9,9 @@
+ #include "gl.h"
+ #include <algorithm>
+ #include <chrono>
++#include <mutex>
++#include <atomic>
++extern std::atomic<uint32_t> g_vi_xfb_addr;  // hw/vi.cpp
+ #include <unordered_map>
+ #include <unordered_set>
+ 
+@@ -360,6 +363,7 @@ static void upload_indices(const Batch& b) {
+ static GLuint g_copy_prog, g_copy_vao;
+ static GLint g_copy_u_src, g_copy_u_rect, g_copy_u_mode, g_copy_u_depth;
+ static GLuint g_blit_prog;
++static void post_programs_init(GLuint cvs);
+ static GLint g_blit_u_src, g_blit_u_rect;
+ static GLuint g_copy_fbo;
+ // The morph's background: see draw_morph_background.
+@@ -1131,6 +1135,7 @@ void render_init(int internal_scale) {
+     g_blit_prog = link(cvs, compile(GL_FRAGMENT_SHADER, kBlitFS));
+     g_blit_u_src = glGetUniformLocation(g_blit_prog, "u_src");
+     g_blit_u_rect = glGetUniformLocation(g_blit_prog, "u_rect");
++    post_programs_init(cvs);
+     glGenVertexArrays(1, &g_copy_vao);
+     glGenFramebuffers(1, &g_copy_fbo);
+     {
+@@ -2699,8 +2704,134 @@ static void blit_rect_to_output(GLuint src_tex, uint32_t tex_w, uint32_t tex_h,
+ static void blit_to_output(const EfbCopyCmd& c, GLuint src_tex) {
+     blit_rect_to_output(src_tex, EFB_W, EFB_H, c.src_x, c.src_y, c.src_w, c.src_h);
+ }
++// Output post-processing (desktop frontends; gcn_set_post): the frame fills the window --
++// the game decides its own shape, 4:3 or its own 16:9 mode -- through up to two passes:
++//  1. resolve: the frame (rendered at the internal scale) box-filtered down to the output
++//     size, which is the window capped at GCN max output height (1080 lines by default), so
++//     an internal scale above the output is supersampling;
++//  2. post: FXAA (fxaa() below, BSD-3, (c) 2011 Armin Ronacher, via mattdesl/glsl-fxaa) and/or
++//     a preset (scanlines / CRT mask / sharpen), then stretched to the window.
++// With neither and no downscale or cap the single original blit is used.
++static std::atomic<int> g_post_aa{0}, g_post_preset{0}, g_req_scale{0}, g_out_max_h{1080};
++static GLuint g_resolve_prog, g_post_prog, g_post_fbo, g_post_tex;
++static GLint g_res_u_src, g_res_u_rect, g_res_u_step, g_res_u_taps;
++static GLint g_post_u_src, g_post_u_rect, g_post_u_size, g_post_u_aa, g_post_u_preset, g_post_u_lines;
++static int g_post_w, g_post_h;
++static const char* kResolveFS = GCN_GLSL_VERSION R"(
++in vec2 v_uv;
++uniform sampler2D u_src;
++uniform vec2 u_step;   // one output pixel, in source uv
++uniform int u_taps;    // taps per axis, 1..4
++out vec4 o;
++void main() {
++    vec2 uv = vec2(v_uv.x, 1.0 - v_uv.y);
++    vec3 c = vec3(0.0);
++    for (int j = 0; j < 4; j++) {
++        if (j >= u_taps) break;
++        for (int i = 0; i < 4; i++) {
++            if (i >= u_taps) break;
++            vec2 off = (vec2(float(i), float(j)) + 0.5) / float(u_taps) - 0.5;
++            c += texture(u_src, uv + off * u_step).rgb;
++        }
++    }
++    o = vec4(c / float(u_taps * u_taps), 1.0);
++}
++)";
++static const char* kPostFS = GCN_GLSL_VERSION R"(
++in vec2 v_uv;
++uniform sampler2D u_src;
++uniform vec2 u_size;     // u_src in pixels
++uniform int u_aa;        // 1: FXAA
++uniform int u_preset;    // 0 none, 1 scanlines, 2 CRT, 3 sharpen
++uniform float u_lines;   // the game's lines (448/480), for scanlines
++out vec4 o;
++/* fxaa(): Basic FXAA implementation based on the code on geeks3d.com. From
++   https://github.com/mitsuhiko/webgl-meincraft via https://github.com/mattdesl/glsl-fxaa.
++   Copyright (c) 2011 by Armin Ronacher. Some rights reserved. Redistribution and use in source
++   and binary forms, with or without modification, are permitted under the BSD 3-clause terms
++   in LICENSES/glsl-fxaa-BSD.txt. Adapted to GLSL 3.30 (texture(), no precision qualifiers). */
++#define FXAA_REDUCE_MIN (1.0 / 128.0)
++#define FXAA_REDUCE_MUL (1.0 / 8.0)
++#define FXAA_SPAN_MAX 8.0
++vec4 fxaa(sampler2D tex, vec2 fragCoord, vec2 resolution) {
++    vec2 inverseVP = 1.0 / resolution;
++    vec3 rgbNW = texture(tex, (fragCoord + vec2(-1.0, -1.0)) * inverseVP).xyz;
++    vec3 rgbNE = texture(tex, (fragCoord + vec2(1.0, -1.0)) * inverseVP).xyz;
++    vec3 rgbSW = texture(tex, (fragCoord + vec2(-1.0, 1.0)) * inverseVP).xyz;
++    vec3 rgbSE = texture(tex, (fragCoord + vec2(1.0, 1.0)) * inverseVP).xyz;
++    vec4 texColor = texture(tex, fragCoord * inverseVP);
++    vec3 rgbM = texColor.xyz;
++    vec3 luma = vec3(0.299, 0.587, 0.114);
++    float lumaNW = dot(rgbNW, luma), lumaNE = dot(rgbNE, luma);
++    float lumaSW = dot(rgbSW, luma), lumaSE = dot(rgbSE, luma);
++    float lumaM = dot(rgbM, luma);
++    float lumaMin = min(lumaM, min(min(lumaNW, lumaNE), min(lumaSW, lumaSE)));
++    float lumaMax = max(lumaM, max(max(lumaNW, lumaNE), max(lumaSW, lumaSE)));
++    vec2 dir;
++    dir.x = -((lumaNW + lumaNE) - (lumaSW + lumaSE));
++    dir.y = ((lumaNW + lumaSW) - (lumaNE + lumaSE));
++    float dirReduce = max((lumaNW + lumaNE + lumaSW + lumaSE) * (0.25 * FXAA_REDUCE_MUL), FXAA_REDUCE_MIN);
++    float rcpDirMin = 1.0 / (min(abs(dir.x), abs(dir.y)) + dirReduce);
++    dir = min(vec2(FXAA_SPAN_MAX), max(vec2(-FXAA_SPAN_MAX), dir * rcpDirMin)) * inverseVP;
++    vec3 rgbA = 0.5 * (texture(tex, fragCoord * inverseVP + dir * (1.0 / 3.0 - 0.5)).xyz +
++                       texture(tex, fragCoord * inverseVP + dir * (2.0 / 3.0 - 0.5)).xyz);
++    vec3 rgbB = rgbA * 0.5 + 0.25 * (texture(tex, fragCoord * inverseVP + dir * -0.5).xyz +
++                                     texture(tex, fragCoord * inverseVP + dir * 0.5).xyz);
++    float lumaB = dot(rgbB, luma);
++    return ((lumaB < lumaMin) || (lumaB > lumaMax)) ? vec4(rgbA, texColor.a) : vec4(rgbB, texColor.a);
++}
++// The presets below are this project's own (MIT, as gcn-recomp).
++void main() {
++    vec2 px = v_uv * u_size;
++    vec3 c = u_aa == 1 ? fxaa(u_src, px, u_size).rgb : texture(u_src, v_uv).rgb;
++    if (u_preset == 1 || u_preset == 2) {
++        float l = v_uv.y * u_lines;
++        float s = 0.5 + 0.5 * cos(6.2831853 * (fract(l) - 0.5));
++        c *= mix(0.62, 1.08, s);
++        if (u_preset == 2) {
++            int m = int(mod(gl_FragCoord.x, 3.0));
++            vec3 mask = m == 0 ? vec3(1.0, 0.78, 0.78) : (m == 1 ? vec3(0.78, 1.0, 0.78) : vec3(0.78, 0.78, 1.0));
++            vec2 d = v_uv - 0.5;
++            c *= mask * 1.18 * (1.0 - 0.35 * dot(d, d));
++        }
++    } else if (u_preset == 3) {
++        vec2 t = 1.0 / u_size;
++        vec3 n = texture(u_src, v_uv + vec2(t.x, 0.0)).rgb + texture(u_src, v_uv - vec2(t.x, 0.0)).rgb +
++                 texture(u_src, v_uv + vec2(0.0, t.y)).rgb + texture(u_src, v_uv - vec2(0.0, t.y)).rgb;
++        c = clamp(c + 0.35 * (4.0 * c - n), 0.0, 1.0);
++    }
++    o = vec4(c, 1.0);
++}
++)";
++static void post_programs_init(GLuint cvs) {
++    g_resolve_prog = link(cvs, compile(GL_FRAGMENT_SHADER, kResolveFS));
++    g_res_u_src = glGetUniformLocation(g_resolve_prog, "u_src");
++    g_res_u_rect = glGetUniformLocation(g_resolve_prog, "u_rect");
++    g_res_u_step = glGetUniformLocation(g_resolve_prog, "u_step");
++    g_res_u_taps = glGetUniformLocation(g_resolve_prog, "u_taps");
++    g_post_prog = link(cvs, compile(GL_FRAGMENT_SHADER, kPostFS));
++    g_post_u_src = glGetUniformLocation(g_post_prog, "u_src");
++    g_post_u_rect = glGetUniformLocation(g_post_prog, "u_rect");
++    g_post_u_size = glGetUniformLocation(g_post_prog, "u_size");
++    g_post_u_aa = glGetUniformLocation(g_post_prog, "u_aa");
++    g_post_u_preset = glGetUniformLocation(g_post_prog, "u_preset");
++    g_post_u_lines = glGetUniformLocation(g_post_prog, "u_lines");
++}
++static void post_target(int w, int h) {
++    if (g_post_tex && w == g_post_w && h == g_post_h) return;
++    if (!g_post_tex) { glGenTextures(1, &g_post_tex); glGenFramebuffers(1, &g_post_fbo); }
++    glBindTexture(GL_TEXTURE_2D, g_post_tex);
++    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++    glBindFramebuffer(GL_FRAMEBUFFER, g_post_fbo);
++    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_post_tex, 0);
++    g_post_w = w;
++    g_post_h = h;
++}
+ static void blit_rect_to_output(GLuint src_tex, uint32_t tex_w, uint32_t tex_h, uint32_t rx, uint32_t ry, uint32_t rw, uint32_t rh) {
+-    glBindFramebuffer(GL_FRAMEBUFFER, g_output_fbo);
+     glDisable(GL_SCISSOR_TEST);
+     glDisable(GL_BLEND);
+     set_logic_op_off();
+@@ -2708,24 +2839,59 @@ static void blit_rect_to_output(GLuint src_tex, uint32_t tex_w, uint32_t tex_h,
+     glDisable(GL_CULL_FACE);
+     g_gl_cull = 0;
+     glColorMask(1, 1, 1, 1);
+-    glViewport(0, 0, g_win_w, g_win_h);
+-    glClearColor(0, 0, 0, 1);
+-    glClear(GL_COLOR_BUFFER_BIT);
+-    // Letterbox to 4:3
+-    int w = g_win_w, h = g_win_h;
+-    int vw = w, vh = w * 3 / 4;
+-    if (vh > h) { vh = h; vw = h * 4 / 3; }
+-    glViewport((w - vw) / 2, (h - vh) / 2, vw, vh);
+-    glUseProgram(g_blit_prog);
++    const int w = g_win_w, h = g_win_h;
++    float rect[4] = {(float)rx / tex_w, (float)(ry + rh) / tex_h, (float)(rx + rw) / tex_w, (float)ry / tex_h};
+     glActiveTexture(GL_TEXTURE0);
+     glBindTexture(GL_TEXTURE_2D, src_tex);
+     glBindSampler(0, 0);
+-    glUniform1i(g_blit_u_src, 0);
+-    float rect[4] = {(float)rx / tex_w, (float)(ry + rh) / tex_h, (float)(rx + rw) / tex_w, (float)ry / tex_h};
+-    glUniform4fv(g_blit_u_rect, 1, rect);
+-    glBindVertexArray(g_copy_vao);
+-    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+-    glBindVertexArray(g_vao);
++    // The source's real pixels: an EFB texture is the internal scale times its EFB size.
++    GLint real_w = (GLint)tex_w, real_h = (GLint)tex_h;
++    glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &real_w);
++    glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &real_h);
++    const float src_px_w = (float)rw * real_w / tex_w, src_px_h = (float)rh * real_h / tex_h;
++    const int aa = g_post_aa.load(), preset = g_post_preset.load(), max_h = g_out_max_h.load();
++    int ow = w, oh = h;
++    if (max_h > 0 && oh > max_h) { ow = (int)((float)w * max_h / h + 0.5f); oh = max_h; }
++    const bool downscale = src_px_h > oh * 1.05f || src_px_w > ow * 1.05f;
++    if (!g_post_prog || (!aa && !preset && !downscale && ow == w && oh == h)) {
++        glBindFramebuffer(GL_FRAMEBUFFER, g_output_fbo);
++        glViewport(0, 0, w, h);
++        glUseProgram(g_blit_prog);
++        glUniform1i(g_blit_u_src, 0);
++        glUniform4fv(g_blit_u_rect, 1, rect);
++        glBindVertexArray(g_copy_vao);
++        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
++        glBindVertexArray(g_vao);
++    } else {
++        post_target(ow, oh);
++        glBindFramebuffer(GL_FRAMEBUFFER, g_post_fbo);
++        glViewport(0, 0, ow, oh);
++        glUseProgram(g_resolve_prog);
++        glUniform1i(g_res_u_src, 0);
++        glUniform4fv(g_res_u_rect, 1, rect);
++        int taps = (int)std::ceil(std::max(src_px_w / ow, src_px_h / oh) - 0.05f);
++        taps = taps < 1 ? 1 : taps > 4 ? 4 : taps;
++        glUniform2f(g_res_u_step, (rect[2] - rect[0]) / ow, (rect[1] - rect[3]) / oh);
++        glUniform1i(g_res_u_taps, taps);
++        glBindVertexArray(g_copy_vao);
++        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
++        glBindFramebuffer(GL_FRAMEBUFFER, g_output_fbo);
++        glViewport(0, 0, w, h);
++        glUseProgram(g_post_prog);
++        glBindTexture(GL_TEXTURE_2D, g_post_tex);
++        glUniform1i(g_post_u_src, 0);
++        const float full[4] = {0, 0, 1, 1};
++        glUniform4fv(g_post_u_rect, 1, full);
++        glUniform2f(g_post_u_size, (float)ow, (float)oh);
++        glUniform1i(g_post_u_aa, aa);
++        glUniform1i(g_post_u_preset, preset);
++        glUniform1f(g_post_u_lines, rh ? (float)rh : 448.0f);
++        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
++        glBindVertexArray(g_vao);
++    }
++    // A requested internal scale is taken between frames (gcn_set_internal_scale).
++    const int req = g_req_scale.exchange(0);
++    if (req && req != g_scale) render_set_internal_scale(req);
+ }
+ 
+ // The external framebuffers. A game whose EFB cannot hold a whole frame (anti-aliased,
+@@ -2811,7 +2977,97 @@ static Xfb* xfb_write(const EfbCopyCmd& c) {
+     return &x;
+ }
+ 
++// An XFB the CPU wrote itself. Some games play their movies by decoding each frame
++// straight into the external framebuffer (YUYV) through the redirected write-gather pipe,
++// with no GX draw and no display copy of it, and the VI shows it. The game project calls
++// gcn_cpu_xfb_capture() on the guest thread once the frame is written; it is copied out at
++// once (the decoder may start on the next frame) and shown at the next present in place
++// of the EFB.
++static std::mutex g_cpu_xfb_mu;
++static std::vector<uint8_t> g_cpu_xfb;   // YUYV
++static uint32_t g_cpu_xfb_w, g_cpu_xfb_h;
++static bool g_cpu_xfb_pending;
++static GLuint g_cpu_xfb_tex;
++static uint32_t g_cpu_xfb_stale = 1000, g_cpu_xfb_shown_w, g_cpu_xfb_shown_h;
++extern "C" void gcn_cpu_xfb_capture(uint32_t addr, uint32_t width_px, uint32_t height) {
++    if (!height) height = vi_display_height();
++    { static int n; if (n++ < 3) LOG(LOG_GX, "cpu xfb capture %08X %ux%u", addr, width_px, height); }
++    { static const bool lg = getenv("GCN_CPU_XFB_LOG") != nullptr;
++      if (lg) { fprintf(stderr, "[cpuxfb] cap %08X %ux%u vi=%08X present=%u\n", addr, width_px, height, g_vi_xfb_addr.load(), g_present_count); fflush(stderr); } }
++    if (!width_px || !height || width_px > 1024 || height > 1024) return;
++    addr &= 0x01FFFFFF;
++    const size_t n = (size_t)width_px * 2 * height;
++    if (addr + n > RAM_SIZE) return;
++    std::lock_guard<std::mutex> lk(g_cpu_xfb_mu);
++    g_cpu_xfb.assign(phys_ptr(addr), phys_ptr(addr) + n);
++    g_cpu_xfb_w = width_px;
++    g_cpu_xfb_h = height;
++    g_cpu_xfb_pending = true;
++    { static int n; if (getenv("GCN_CPU_XFB_RAW") && n++ == 30) { if (FILE* f = fopen(getenv("GCN_CPU_XFB_RAW"), "wb")) { fwrite(g_cpu_xfb.data(), 1, g_cpu_xfb.size(), f); fclose(f); } } }
++}
++static bool present_cpu_xfb(bool repeat_last) {
++    std::vector<uint8_t> rgba;
++    uint32_t w, h;
++    {
++        std::lock_guard<std::mutex> lk(g_cpu_xfb_mu);
++        // The VI keeps showing the movie's frame across presents that bring no new one (the
++        // game may still issue display copies of an EFB it no longer draws into); show the
++        // last frame again for a short while rather than that EFB.
++        if (!g_cpu_xfb_pending) {
++            if (repeat_last && g_cpu_xfb_tex && g_cpu_xfb_stale < 8) {
++                g_cpu_xfb_stale++;
++                if (!g_pair_second) g_present_count++;
++                blit_rect_to_output(g_cpu_xfb_tex, g_cpu_xfb_shown_w, g_cpu_xfb_shown_h, 0, 0, g_cpu_xfb_shown_w, g_cpu_xfb_shown_h);
++                return true;
++            }
++            return false;
++        }
++        g_cpu_xfb_stale = 0;
++        { static int n; if (n++ < 3) LOG(LOG_GX, "cpu xfb present"); }
++        g_cpu_xfb_pending = false;
++        w = g_cpu_xfb_w;
++        h = g_cpu_xfb_h;
++        rgba.resize((size_t)w * h * 4);
++        // Bottom row first: blit_rect_to_output samples the texture the way the EFB is laid out.
++        for (uint32_t y = 0; y < h; y++) {
++            const uint8_t* src = &g_cpu_xfb[(size_t)y * w * 2];
++            uint8_t* dst = &rgba[(size_t)(h - 1 - y) * w * 4];
++            for (uint32_t x = 0; x + 1 < w; x += 2, src += 4, dst += 8) {
++                const float u = src[1] - 128.0f, v = src[3] - 128.0f;
++                for (int k = 0; k < 2; k++) {
++                    const float yy = 1.164f * (src[k * 2] - 16.0f);
++                    auto cl = [](float f) { return (uint8_t)(f < 0 ? 0 : f > 255 ? 255 : f); };
++                    dst[k * 4 + 0] = cl(yy + 1.596f * v);
++                    dst[k * 4 + 1] = cl(yy - 0.392f * u - 0.813f * v);
++                    dst[k * 4 + 2] = cl(yy + 2.017f * u);
++                    dst[k * 4 + 3] = 255;
++                }
++            }
++        }
++    }
++    if (!g_cpu_xfb_tex) glGenTextures(1, &g_cpu_xfb_tex);
++    glBindTexture(GL_TEXTURE_2D, g_cpu_xfb_tex);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)w, (GLsizei)h, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
++    if (!g_pair_second) g_present_count++;
++    if (g_dump_dir && g_dump_every && g_present_count % g_dump_every == 0) {
++        std::vector<uint8_t> top((size_t)w * h * 4);
++        for (uint32_t y = 0; y < h; y++) memcpy(&top[(size_t)y * w * 4], &rgba[(size_t)(h - 1 - y) * w * 4], (size_t)w * 4);
++        char path[512];
++        snprintf(path, sizeof(path), "%s/frame_%05u%s.png", g_dump_dir, g_present_count, g_dump_suffix);
++        write_png(path, top.data(), (int)w, (int)h);
++    }
++    g_cpu_xfb_shown_w = w;
++    g_cpu_xfb_shown_h = h;
++    blit_rect_to_output(g_cpu_xfb_tex, w, h, 0, 0, w, h);
++    return true;
++}
++
++bool render_present_cpu_xfb() { return present_cpu_xfb(false); }
++
+ static void present(const EfbCopyCmd& c) {
++    if (present_cpu_xfb(true)) return;
+     // A copy that is part of a frame: into the XFB, and nothing to show unless it was the
+     // last part.
+     Xfb* xfb = nullptr;
+@@ -4553,3 +4809,8 @@ bool render_execute_stereo_pair(Batch& b, unsigned fbo_l, unsigned fbo_r, float
+ }
+ 
+ }  // namespace gx
++
++// Desktop output settings (overlay.h).
++extern "C" void gcn_set_post(int aa, int preset) { gx::g_post_aa = aa; gx::g_post_preset = preset; }
++extern "C" void gcn_set_internal_scale(int scale) { gx::g_req_scale = scale < 1 ? 1 : scale > 4 ? 4 : scale; }
++extern "C" void gcn_set_output_max_height(int lines) { gx::g_out_max_h = lines; }
+diff --git a/runtime/gx/render_gl.h b/runtime/gx/render_gl.h
+index c9ceaf3..adb310f 100644
+--- a/runtime/gx/render_gl.h
++++ b/runtime/gx/render_gl.h
+@@ -57,6 +57,8 @@ void render_set_window_size(int w, int h);
+ void render_set_output_fbo(unsigned fbo);
+ 
+ bool render_execute(Batch& b);
++// Show a frame the CPU wrote into the XFB itself (gcn_cpu_xfb_capture), if one is waiting.
++bool render_present_cpu_xfb();
+ 
+ // Frames presented so far, for tracing what a display frame is actually showing.
+ uint32_t present_count();
+diff --git a/runtime/gx/render_stub.cpp b/runtime/gx/render_stub.cpp
+index 6b13afb..8e25062 100644
+--- a/runtime/gx/render_stub.cpp
++++ b/runtime/gx/render_stub.cpp
+@@ -16,3 +16,6 @@ void render_set_shader_keys(const void*, size_t) {}
+ void render_set_push_out(float) {}
+ uint32_t present_count() { return 0; }
+ }  // namespace gx
++
++// The benchmark draws nothing: a frame the CPU wrote into the XFB is dropped.
++extern "C" void gcn_cpu_xfb_capture(uint32_t, uint32_t, uint32_t) {}
+diff --git a/runtime/gx/texture.cpp b/runtime/gx/texture.cpp
+index 2dd18b8..a5c11b7 100644
+--- a/runtime/gx/texture.cpp
++++ b/runtime/gx/texture.cpp
+@@ -1,5 +1,7 @@
++#include <atomic>
+ // GX texture decoding (all formats -> RGBA8), TLUT (palette) memory, and the
+ // guest-side texture cache.
++#include <cstdlib>
+ #include <algorithm>
+ #include "../runtime.h"
+ #include "gx.h"
+@@ -395,7 +397,39 @@ static void efb_copy_palette(const TexParams& p, uint32_t copy_fmt, TexLookup& r
+     r.pal_bits = bits;
+ }
+ 
++// TMEM preloads. The GameCube samples a preloaded texture from TMEM, so a game may reuse its
++// RAM straight after the preload: NFL Street 2's loading screen preloads its 640x448 picture
++// and streams the next module over the RAM while still drawing it. Read from RAM, that
++// drew the module's bytes as a picture. Keyed by TMEM address; each holds its RAM source.
++namespace {
++struct Preload { uint32_t src; std::vector<uint8_t> bytes; };
++std::unordered_map<uint32_t, Preload> g_preloads;
++}
++void texture_preload(uint32_t src, uint32_t tmem, uint32_t bytes) {
++    src &= 0x03FFFFFF;
++    if (!bytes || src + bytes > RAM_SIZE) return;
++    Preload& pl = g_preloads[tmem];
++    pl.src = src;
++    pl.bytes.assign(phys_ptr(src), phys_ptr(src) + bytes);
++}
++const std::vector<uint8_t>* texture_preloaded(uint32_t src, uint32_t tmem) {
++    auto it = g_preloads.find(tmem);
++    if (it == g_preloads.end() || it->second.src != (src & 0x03FFFFFF)) return nullptr;
++    return &it->second.bytes;
++}
++
++// Texture replacement for frontends (overlay.h). The replacer runs on the guest thread, as
++// textures are decoded; a flush asked for from another thread is taken at the next lookup,
++// so every texture is decoded (and offered to the replacer) again.
++typedef void (*GcnTextureReplacer)(uint64_t hash, uint32_t level, uint32_t w, uint32_t h, uint32_t* rgba);
++static std::atomic<GcnTextureReplacer> g_tex_replacer{nullptr};
++static std::atomic<bool> g_tex_flush{false};
++extern "C" void gcn_set_texture_replacer(GcnTextureReplacer fn) { g_tex_replacer = fn; g_tex_flush = true; }
++extern "C" void gcn_texture_cache_flush(void) { g_tex_flush = true; }
++
+ TexLookup texture_lookup(const TexParams& p, std::vector<std::shared_ptr<TexData>>& new_textures) {
++    if (g_tex_flush.exchange(false))
++        for (auto& kv : g_cache) drop_variants(kv.second);
+     uint32_t addr = p.addr & 0x03FFFFFF;
+     // EFB copies at this address take priority (the copy isn't written back to RAM),
+     // unless the RAM there has changed since, which means the copy has been replaced.
+@@ -438,8 +472,9 @@ TexLookup texture_lookup(const TexParams& p, std::vector<std::shared_ptr<TexData
+         w = w > 1 ? w / 2 : 1;
+         h = h > 1 ? h / 2 : 1;
+     }
+-    if (addr + total > RAM_SIZE) return {0, false};
+-    const uint8_t* src = phys_ptr(addr);
++    const bool from_tmem = p.data && p.data_len >= total;
++    if (!from_tmem && addr + total > RAM_SIZE) return {0, false};
++    const uint8_t* src = from_tmem ? p.data : phys_ptr(addr);
+ 
+     // The texels are checked once per frame, on the assumption that the game does not
+     // rewrite a texture between two draws of the same frame. GCN_TEXHASH_ALWAYS=1 checks
+@@ -482,6 +517,16 @@ TexLookup texture_lookup(const TexParams& p, std::vector<std::shared_ptr<TexData
+         w = w > 1 ? w / 2 : 1;
+         h = h > 1 ? h / 2 : 1;
+     }
++    // A frontend's replacement art (gcn_set_texture_replacer): keyed by td->hash (texels and
++    // palette), it may repaint each level in place at the decoded size.
++    if (GcnTextureReplacer rep = g_tex_replacer.load()) {
++        uint32_t lw = p.width, lh = p.height;
++        for (uint32_t l = 0; l < (uint32_t)td->levels.size(); l++) {
++            rep(td->hash, l, lw, lh, td->levels[l].data());
++            lw = lw > 1 ? lw / 2 : 1;
++            lh = lh > 1 ? lh / 2 : 1;
++        }
++    }
+     e.variants.push_back({pal_hash, td});
+     new_textures.push_back(td);
+     // GCN_TEXLOG=1 reports every texture decoded: where it came from, its shape, and how
+diff --git a/runtime/gx/texture.h b/runtime/gx/texture.h
+index 9468a45..45b9e7c 100644
+--- a/runtime/gx/texture.h
++++ b/runtime/gx/texture.h
+@@ -15,8 +15,17 @@ enum TexFmt : uint32_t {
+ struct TexParams {
+     uint32_t addr, fmt, width, height, levels;
+     uint32_t tlut_off, tlut_fmt;
++    // A texture preloaded into TMEM (GXPreLoadEntireTexture) is sampled from there, not from
++    // RAM: the bytes as they were at the preload, when they are on hand (texture_preload).
++    const uint8_t* data = nullptr;
++    size_t data_len = 0;
+ };
+ 
++// BP 0x63 (TX_LOADBLOCK3) after 0x60/0x61: the preload of `bytes` from `src` to TMEM `tmem`.
++void texture_preload(uint32_t src, uint32_t tmem, uint32_t bytes);
++// The bytes last preloaded to TMEM `tmem` from `src`, or null.
++const std::vector<uint8_t>* texture_preloaded(uint32_t src, uint32_t tmem);
++
+ struct TexLookup {
+     uint32_t id;
+     bool efb;
+diff --git a/runtime/gx/xf.cpp b/runtime/gx/xf.cpp
+index 80a7a17..ccef285 100644
+--- a/runtime/gx/xf.cpp
++++ b/runtime/gx/xf.cpp
+@@ -818,6 +818,13 @@ static void resolve_texture(PixelState& st, int map) {
+     p.levels = levels;
+     p.tlut_off = (tlut & 0x3FF) << 9;
+     p.tlut_fmt = (tlut >> 10) & 3;
++    // IMAGE1 bit 21: the map is a preloaded TMEM region (GXLoadTexObjPreLoaded).
++    const uint32_t img1 = bp[base + 0x0C];
++    if ((img1 >> 21) & 1)
++        if (const std::vector<uint8_t>* pl = texture_preloaded(p.addr, (img1 & 0x7FFF) << 5)) {
++            p.data = pl->data();
++            p.data_len = pl->size();
++        }
+     const auto t0 = frametime_on() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+     TexLookup r = texture_lookup(p, batch().new_textures);
+     if (frametime_on()) g_tex_ms += ms_since(t0);
+@@ -1665,6 +1672,13 @@ void renderer_bp_write(uint32_t reg, uint32_t v) {
+         else g_tev_reg[r][half] = v;
+         return;
+     }
++    if (reg == 0x63) {  // TX_LOADBLOCK3: preload to TMEM, 32-byte lines (both banks for RGBA8)
++        uint32_t src = (g_state.bp[0x60] & 0x1FFFFF) << 5;
++        uint32_t tmem = (g_state.bp[0x61] & 0x7FFF) << 5;
++        uint32_t lines = v & 0x7FFF, type = (v >> 15) & 3;
++        texture_preload(src, tmem, lines * 32 * (type == 1 ? 2 : 1));
++        return;
++    }
+     if (reg == 0x65) {  // load TLUT
+         uint32_t src = (g_state.bp[0x64] & 0x1FFFFF) << 5;
+         uint32_t tmem = (v & 0x3FF) << 9;
+diff --git a/runtime/heap_trace.cpp b/runtime/heap_trace.cpp
+index 0101397..9b0ee1d 100644
+--- a/runtime/heap_trace.cpp
++++ b/runtime/heap_trace.cpp
+@@ -25,6 +25,7 @@
+ // The hooks run on the guest thread, which is serialised, but an interrupt in the
+ // allocator's search loop can switch guest threads between entry and return, so the pending
+ // request is keyed by the CPU making it.
++#include <cstdlib>
+ #include "runtime.h"
+ #include <algorithm>
+ #include <tuple>
+diff --git a/runtime/main.cpp b/runtime/main.cpp
+index b959871..9415c6b 100644
+--- a/runtime/main.cpp
++++ b/runtime/main.cpp
+@@ -211,25 +211,51 @@ static void merge_desktop_pad(PadState& p) {
+     rumbling = motor;
+ }
+ 
++// Optional hooks a game project may register (overlay.h): a settings overlay drawn over the
++// game image, which sees window events first and, while it is open, takes the controller
++// away from the game.
++#include "overlay.h"
++static GcnOverlayHooks g_overlay;
++extern "C" void gcn_set_overlay_hooks(const GcnOverlayHooks* h) { if (h) g_overlay = *h; }
++
+ static void update_pad() {
+     PadState p;
+     p.connected = true;
+     merge_desktop_pad(p);
++    if (g_overlay.captures_input && g_overlay.captures_input()) { p = PadState(); p.connected = true; }
+     input_script_apply(p);
+     pad_set_state(0, p);
+ }
+ 
+ // The window's events. False once the user has asked to quit.
++// Presents are held to 60 a second however fast the host is (house rule: no more than
++// 60 fps). GCN_NO_FPS_CAP=1 lifts it, for benchmarking.
++static void present_window(SDL_Window* win, int dw, int dh) {
++    if (g_overlay.draw) g_overlay.draw(dw, dh);
++    glBindFramebuffer(GL_FRAMEBUFFER, 0);
++    SDL_GL_SwapWindow(win);
++    static const bool uncapped = getenv("GCN_NO_FPS_CAP") != nullptr;
++    if (uncapped) return;
++    using clk = std::chrono::steady_clock;
++    static clk::time_point next = clk::now();
++    const auto period = std::chrono::nanoseconds(1000000000LL / 60);
++    next += period;
++    const auto now = clk::now();
++    if (next > now) std::this_thread::sleep_until(next);
++    else if (now - next > 4 * period) next = now;  // fell behind: do not try to catch up
++}
++
+ static bool pump_events() {
+     SDL_Event e;
+     bool running = true;
+     while (SDL_PollEvent(&e)) {
++        if (g_overlay.event && e.type != SDL_QUIT && g_overlay.event(&e)) continue;
+         input_map_event(e);
+         if (e.type == SDL_QUIT) running = false;
+         // A device controls.txt binds is the file's alone.
+         else if (e.type == SDL_CONTROLLERDEVICEADDED && !g_ctrl && !input_map_binds_index(e.cdevice.which))
+             g_ctrl = SDL_GameControllerOpen(e.cdevice.which);
+-        else if (e.type == SDL_KEYDOWN && e.key.keysym.scancode == SDL_SCANCODE_ESCAPE) running = false;
++        else if (!g_overlay.event && e.type == SDL_KEYDOWN && e.key.keysym.scancode == SDL_SCANCODE_ESCAPE) running = false;
+     }
+     return running;
+ }
+@@ -407,6 +433,7 @@ int main(int argc, char** argv) {
+     }
+ #endif
+     gx::render_init(scale);
++    if (g_overlay.init) g_overlay.init(win);
+     if (g_eye_mode) eye_init();
+     if (first_person) gx::render_set_first_person(true);
+     if (gx::g_dump_dir) plat_make_dirs(gx::g_dump_dir);
+@@ -427,7 +454,11 @@ int main(int argc, char** argv) {
+         SDL_GL_GetDrawableSize(win, &dw, &dh);
+         gx::render_set_window_size(dw, dh);
+         auto b = gx::take_batch(4);
+-        if (!b) continue;
++        if (!b) {
++            // A movie the game decodes straight into the XFB comes with no GX work at all.
++            if (gx::render_present_cpu_xfb()) { present_window(win, dw, dh); frames++; }
++            continue;
++        }
+         // GCN_STEREOLOG=1: what the game's stereo hook (vr_game.h) would have a headset
+         // show, whenever the answer changes, numbered as the frame dumps are.
+         static const bool stereolog = getenv("GCN_STEREOLOG") != nullptr;
+@@ -468,6 +499,7 @@ int main(int argc, char** argv) {
+         } else {
+             presented = gx::render_execute(*b);
+         }
++        if (!presented) presented = gx::render_present_cpu_xfb();
+         if (presented) {
+             // macOS (GL on Metal) only presents correctly with the window framebuffer bound.
+             glBindFramebuffer(GL_FRAMEBUFFER, 0);
+@@ -476,7 +508,7 @@ int main(int argc, char** argv) {
+                 SDL_GL_GetDrawableSize(win, &rw, &rh);
+                 record::frame(0, rw, rh);
+             }
+-            SDL_GL_SwapWindow(win);
++            present_window(win, dw, dh);
+             frames++;
+             auto now = std::chrono::steady_clock::now();
+             double secs = std::chrono::duration<double>(now - t0).count();
+@@ -484,6 +516,8 @@ int main(int argc, char** argv) {
+                 char title[128];
+                 snprintf(title, sizeof(title), GCN_APP_LABEL " - %.1f fps", frames / secs);
+                 SDL_SetWindowTitle(win, title);
++                static const bool fps_log = getenv("GCN_FPS_LOG") != nullptr;
++                if (fps_log) { fprintf(stderr, "[fps] %.1f\n", frames / secs); fflush(stderr); }
+                 frames = 0;
+                 t0 = now;
+             }
+diff --git a/runtime/mmu.cpp b/runtime/mmu.cpp
+index b5f1019..0d46d3f 100644
+--- a/runtime/mmu.cpp
++++ b/runtime/mmu.cpp
+@@ -57,7 +57,12 @@ void mmu_set_sdr1(uint32_t v) { g_sdr1 = v; tlb_flush(); }
+ extern "C" void hle_mtsr(CPU*, uint32_t sr, uint32_t v) { g_sr[sr & 15] = v; tlb_flush(); }
+ extern "C" uint32_t hle_mfsr(CPU*, uint32_t sr) { return g_sr[sr & 15]; }
+ extern "C" void hle_tlbie(CPU*, uint32_t ea) {
+-    g_tlb[(ea >> 12) & (TLB_ENTRIES - 1)].store(0, std::memory_order_relaxed);
++    // The 750's tlbie uses only EA[14:19], the TLB congruence class, and drops every entry
++    // in it whatever the rest of the address. The Nintendo VM library relies on that: its
++    // __VMBASEClearPageFromTLB masks the address to 0x3F000 before the tlbie. So clear every
++    // entry here whose page number has the same low six bits.
++    const uint32_t cls = (ea >> 12) & 0x3F;
++    for (uint32_t i = cls; i < TLB_ENTRIES; i += 64) g_tlb[i].store(0, std::memory_order_relaxed);
+ }
+ 
+ // The hashed page table lookup, as the 750 does it: primary hash, then secondary.
+diff --git a/runtime/overlay.h b/runtime/overlay.h
+new file mode 100644
+index 0000000..4ccca33
+--- /dev/null
++++ b/runtime/overlay.h
+@@ -0,0 +1,34 @@
++// A game project's own overlay (a settings menu, say) on the desktop frontend.
++// Register once, before main runs its loop -- a static initializer in the project's source
++// is enough. Every hook is optional.
++#pragma once
++#include <stdint.h>
++#include <SDL.h>
++#ifdef __cplusplus
++extern "C" {
++#endif
++typedef struct GcnOverlayHooks {
++    void (*init)(SDL_Window* win);           // after the GL context and renderer are up
++    bool (*event)(const SDL_Event* e);       // true: the overlay consumed the event
++    void (*draw)(int w, int h);              // over the presented frame, before the swap
++    bool (*captures_input)(void);            // true: the game sees an idle controller
++} GcnOverlayHooks;
++void gcn_set_overlay_hooks(const GcnOverlayHooks* h);
++// Master output volume 0..100 (audio.cpp).
++void audio_set_master_volume(int pct);
++int audio_master_volume(void);
++// Output post-processing: aa 0 off / 1 FXAA; preset 0 none / 1 scanlines / 2 CRT / 3 sharpen.
++void gcn_set_post(int aa, int preset);
++// Internal resolution scale 1..4, taken between frames (above the output it is supersampling).
++void gcn_set_internal_scale(int scale);
++// Output height cap in lines (default 1080; 0 = none): the frame is resolved at most this tall.
++void gcn_set_output_max_height(int lines);
++// Texture replacement: called on the guest thread for each decoded texture level, keyed by the
++// texture's hash (texels + palette, as GCN_TEXLOG prints it); repaint `rgba` (w*h, R in the low
++// byte) in place. Setting it (or null) re-decodes every texture.
++typedef void (*GcnTextureReplacer)(uint64_t hash, uint32_t level, uint32_t w, uint32_t h, uint32_t* rgba);
++void gcn_set_texture_replacer(GcnTextureReplacer fn);
++void gcn_texture_cache_flush(void);
++#ifdef __cplusplus
++}
++#endif
+diff --git a/runtime/runtime.h b/runtime/runtime.h
+index 67e6472..afa95e6 100644
+--- a/runtime/runtime.h
++++ b/runtime/runtime.h
+@@ -1,5 +1,6 @@
+ // Internal runtime interfaces (C++).
+ #pragma once
++#include <cstdlib>
+ #include "recomp.h"
+ #include <cstdint>
+ #include <ctime>

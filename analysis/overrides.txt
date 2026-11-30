@@ -1,0 +1,11 @@
+# Function-boundary fixes over dtk's analysis (applied by gen_symbols.py).
+# addr size name     (size 0 = delete the symbol at addr)
+# VMBASE: rfi into 0x80245FC8 (the nop before blr) after switching translation on.
+80245FA0 0x28 fn_80245FA0
+80245FCC 0 -
+80245FC8 0x8 fn_80245FC8
+# VMBASE DSI/ISI vector stubs (copied to 0x300/0x400): their rfi lands on the GPR-save tail.
+8024614C 0xF4 __VMBASEDSIVectorStub
+80246240 0x50 __VMBASEDSISaveTail
+802462F4 0xF4 __VMBASEISIVectorStub
+802463E8 0x4C __VMBASEISISaveTail
