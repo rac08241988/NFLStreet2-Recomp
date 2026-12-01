@@ -29,6 +29,17 @@ void gcn_set_output_max_height(int lines);
 typedef void (*GcnTextureReplacer)(uint64_t hash, uint32_t level, uint32_t w, uint32_t h, uint32_t* rgba);
 void gcn_set_texture_replacer(GcnTextureReplacer fn);
 void gcn_texture_cache_flush(void);
+// Optional replacement for a CPU-written XFB movie frame (present thread).
+// `first` is set on the first frame of a movie run, `repeat` when the last XFB
+// is shown again with no new capture. Return 1 and set *out_tex (GL texture
+// name, RGBA8, *out_w x *out_h) to present that instead of the disc movie;
+// return 0 to show the original. The hook owns the texture.
+typedef int (*GcnMovieFrameHook)(int first, int repeat, uint32_t xfb_w, uint32_t xfb_h,
+                                 uint32_t* out_w, uint32_t* out_h, unsigned* out_tex);
+void gcn_set_movie_frame_hook(GcnMovieFrameHook fn);
+// Native screen-space ray-traced lighting: 0 off, 1 subtle, 2 high. Applied to
+// 3D frames only (not CPU-XFB movies). Default off.
+void gcn_set_rtgi(int level);
 #ifdef __cplusplus
 }
 #endif

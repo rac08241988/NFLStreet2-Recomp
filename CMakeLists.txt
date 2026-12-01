@@ -29,10 +29,12 @@ gcn_add_game(
   FPS 60)
 
 # Desktop extras (house rules): the GC kit's fast side-panel menu, the box-art window icon,
-# output capped at 1080 lines (internal scale 1-4x supersampled down), FXAA/presets, Xbox prompts, 60 fps presents.
+# output capped at 1080 lines (internal scale 1-4x supersampled down), FXAA/presets, Xbox prompts,
+# local HD video/UI replacement, native screen-space RTGI, 60 fps presents.
 if(TARGET nflstreet2)
   target_sources(nflstreet2 PRIVATE
-    menu/nfls2_overlay.cpp menu/gc_menu.c menu/nfls2_prompts.cpp)
+    menu/nfls2_overlay.cpp menu/gc_menu.c menu/nfls2_prompts.cpp
+    menu/nfls2_textures.cpp menu/nfls2_video.cpp menu/nfls2_stb.cpp)
   target_include_directories(nflstreet2 PRIVATE
     ${CMAKE_SOURCE_DIR}/menu ${GCN_RECOMP_PATH}/runtime ${GCN_RECOMP_PATH}/runtime/gx/glad/include)
   if(WIN32)

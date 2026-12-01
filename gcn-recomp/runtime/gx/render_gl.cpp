@@ -5,6 +5,7 @@
 #include "../runtime.h"
 #include "render.h"
 #include "render_gl.h"
+#include "../overlay.h"
 #include "shadergen.h"
 #include "gl.h"
 #include <algorithm>
@@ -270,6 +271,30 @@ static EyeGrab g_eye_grab, g_spray_grab, g_restore_grab;
 static int g_eye_w, g_eye_h;
 static bool is_fullscreen_tex(uint32_t id);
 static GLuint g_efb_fbo, g_efb_color, g_efb_depth;
+static bool g_efb_has_stencil = false;
+static void efb_depth_params() {
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+}
+// Packed depth+stencil when the driver accepts it, so 2D/HUD draws can be stencilled
+// out of the optional RTGI pass. Falls back to depth-only if the FB is incomplete.
+static bool efb_alloc_depth(GLuint tex, int w, int h, bool with_stencil) {
+    glBindTexture(GL_TEXTURE_2D, tex);
+    if (with_stencil) {
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH32F_STENCIL8, w, h, 0,
+                     GL_DEPTH_STENCIL, GL_FLOAT_32_UNSIGNED_INT_24_8_REV, nullptr);
+    } else {
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT32F, w, h, 0,
+                     GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
+    }
+    efb_depth_params();
+    return with_stencil;
+}
+static GLenum efb_depth_attachment() {
+    return g_efb_has_stencil ? GL_DEPTH_STENCIL_ATTACHMENT : GL_DEPTH_ATTACHMENT;
+}
 // Copy of the EFB as it looked at the last present. The display copy is immediately
 // followed by an EFB clear, so repainting has to come from here, not the live EFB.
 
@@ -1084,17 +1109,23 @@ void render_init(int internal_scale) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glGenTextures(1, &g_efb_depth);
-    glBindTexture(GL_TEXTURE_2D, g_efb_depth);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT32F, EFB_W * g_scale, EFB_H * g_scale, 0, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     glBindFramebuffer(GL_FRAMEBUFFER, g_efb_fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_efb_color, 0);
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, g_efb_depth, 0);
-    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) fatal("EFB framebuffer incomplete");
+    g_efb_has_stencil = true;
+    efb_alloc_depth(g_efb_depth, EFB_W * g_scale, EFB_H * g_scale, true);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, efb_depth_attachment(), GL_TEXTURE_2D, g_efb_depth, 0);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+        fprintf(stderr, "[rtgi] packed depth-stencil not accepted, 2D mask disabled\n");
+        g_efb_has_stencil = false;
+        efb_alloc_depth(g_efb_depth, EFB_W * g_scale, EFB_H * g_scale, false);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, 0, 0);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, g_efb_depth, 0);
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) fatal("EFB framebuffer incomplete");
+    }
     glClearColor(0, 0, 0, 1);
+    glClearStencil(0);
     clear_depth(1.0f);
-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | (g_efb_has_stencil ? GL_STENCIL_BUFFER_BIT : 0));
 
     glGenVertexArrays(kVertexRing * 9, &g_vaos[0][0]);
     glGenBuffers(kVertexRing, g_vbos);
@@ -1221,15 +1252,12 @@ void render_set_internal_scale(int scale) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glGenTextures(1, &depth);
-    glBindTexture(GL_TEXTURE_2D, depth);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT32F, EFB_W * g_scale, EFB_H * g_scale, 0, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    efb_alloc_depth(depth, EFB_W * g_scale, EFB_H * g_scale, g_efb_has_stencil);
     GLuint fbo = 0;
     glGenFramebuffers(1, &fbo);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
     glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color, 0);
-    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, depth, 0);
+    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, efb_depth_attachment(), GL_TEXTURE_2D, depth, 0);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, g_efb_fbo);
     // A blit is cut by the scissor and the write masks; the state cache was just
     // invalidated, so the next draw sets them again.
@@ -1238,10 +1266,11 @@ void render_set_internal_scale(int scale) {
     glDepthMask(GL_TRUE);
     const GLint ow = EFB_W * old_scale, oh = EFB_H * old_scale, nw = EFB_W * g_scale, nh = EFB_H * g_scale;
     glBlitFramebuffer(0, 0, ow, oh, 0, 0, nw, nh, GL_COLOR_BUFFER_BIT, GL_LINEAR);
-    glBlitFramebuffer(0, 0, ow, oh, 0, 0, nw, nh, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+    GLbitfield zbits = GL_DEPTH_BUFFER_BIT | (g_efb_has_stencil ? GL_STENCIL_BUFFER_BIT : 0);
+    glBlitFramebuffer(0, 0, ow, oh, 0, 0, nw, nh, zbits, GL_NEAREST);
     glBindFramebuffer(GL_FRAMEBUFFER, g_efb_fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color, 0);
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, depth, 0);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, efb_depth_attachment(), GL_TEXTURE_2D, depth, 0);
     glDeleteFramebuffers(1, &fbo);
     glDeleteTextures(1, &g_efb_color);
     glDeleteTextures(1, &g_efb_depth);
@@ -2426,6 +2455,21 @@ static void apply_state(const PixelState& st, int prim) {
             glDisable(GL_DEPTH_TEST);
             glDepthMask(GL_FALSE);
         }
+        if (g_efb_has_stencil) {
+            glEnable(GL_STENCIL_TEST);
+            // Depth-test-off (and VR HUD) draws are 2D overlays: mark them so RTGI
+            // can leave those pixels alone.
+            const bool is_2d = !(zm & 1) || hud_depth;
+            if (is_2d) {
+                glStencilFunc(GL_ALWAYS, 1, 0xFFu);
+                glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+                glStencilMask(0xFFu);
+            } else {
+                glStencilFunc(GL_ALWAYS, 0, 0xFFu);
+                glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+                glStencilMask(0);
+            }
+        }
         g_applied.hud_depth = hud_depth;
     }
     // Cull
@@ -2662,7 +2706,11 @@ static void do_efb_copy(const EfbCopyCmd& c) {
         GLbitfield bits = 0;
         glColorMask(c.clear_color, c.clear_color, c.clear_color, c.clear_alpha);
         if (c.clear_color || c.clear_alpha) bits |= GL_COLOR_BUFFER_BIT;
-        if (c.clear_z) { bits |= GL_DEPTH_BUFFER_BIT; glDepthMask(GL_TRUE); }
+        if (c.clear_z) {
+            bits |= GL_DEPTH_BUFFER_BIT;
+            if (g_efb_has_stencil) bits |= GL_STENCIL_BUFFER_BIT;
+            glDepthMask(GL_TRUE);
+        }
         glClearColor(((c.clear_rgba >> 24) & 0xFF) / 255.0f, ((c.clear_rgba >> 16) & 0xFF) / 255.0f,
                      ((c.clear_rgba >> 8) & 0xFF) / 255.0f, (c.clear_rgba & 0xFF) / 255.0f);
         clear_depth(c.clear_z_value / 16777215.0f);
@@ -2713,6 +2761,9 @@ static void blit_to_output(const EfbCopyCmd& c, GLuint src_tex) {
 //     a preset (scanlines / CRT mask / sharpen), then stretched to the window.
 // With neither and no downscale or cap the single original blit is used.
 static std::atomic<int> g_post_aa{0}, g_post_preset{0}, g_req_scale{0}, g_out_max_h{1080};
+static std::atomic<int> g_post_rtgi{0};  // 0 off, 1 subtle, 2 high
+static void rtgi_programs_init(GLuint cvs);
+static GLuint apply_rtgi(GLuint src_tex, uint32_t tex_w, uint32_t tex_h);
 static GLuint g_resolve_prog, g_post_prog, g_post_fbo, g_post_tex;
 static GLint g_res_u_src, g_res_u_rect, g_res_u_step, g_res_u_taps;
 static GLint g_post_u_src, g_post_u_rect, g_post_u_size, g_post_u_aa, g_post_u_preset, g_post_u_lines;
@@ -2804,6 +2855,7 @@ void main() {
 }
 )";
 static void post_programs_init(GLuint cvs) {
+    rtgi_programs_init(cvs);
     g_resolve_prog = link(cvs, compile(GL_FRAGMENT_SHADER, kResolveFS));
     g_res_u_src = glGetUniformLocation(g_resolve_prog, "u_src");
     g_res_u_rect = glGetUniformLocation(g_resolve_prog, "u_rect");
@@ -2831,6 +2883,229 @@ static void post_target(int w, int h) {
     g_post_w = w;
     g_post_h = h;
 }
+
+// Native screen-space ray-traced GI + contact shadows / AO, applied to 3D EFB frames
+// only (not CPU-XFB movies). Reconstructs view-space positions and normals from the
+// EFB depth buffer and ray-marches in screen space for indirect bounce and occlusion.
+static GLuint g_rtgi_prog, g_rtgi_fbo, g_rtgi_tex;
+static GLint g_rtgi_u_color, g_rtgi_u_depth, g_rtgi_u_size, g_rtgi_u_level;
+static int g_rtgi_w, g_rtgi_h;
+static const char* kRtgiFS = GCN_GLSL_VERSION R"(
+in vec2 v_uv;
+uniform sampler2D u_color;
+uniform sampler2D u_depth;
+uniform vec2 u_size;
+uniform int u_level;   // 1 subtle, 2 high
+out vec4 o;
+
+float ign(vec2 p) {
+    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+// Linearize GL depth (0 near, 1 far) with a generous far plane; SSGI is relative.
+float lin(float d) {
+    const float n = 0.12, f = 400.0;
+    return (n * f) / max(f - d * (f - n), 1e-5);
+}
+vec3 pos_from(vec2 uv, float d) {
+    float z = lin(d);
+    vec2 ndc = uv * 2.0 - 1.0;
+    float aspect = u_size.x / max(u_size.y, 1.0);
+    return vec3(ndc.x * aspect * z, ndc.y * z, -z);
+}
+void main() {
+    // kCopyVS + u_rect (0,1,1,0): v_uv is y-down; EFB textures are sampled like kBlitFS.
+    vec2 uv = vec2(v_uv.x, 1.0 - v_uv.y);
+    vec3 col = texture(u_color, uv).rgb;
+    float d0 = texture(u_depth, uv).r;
+    // Clear / sky / no 3D depth: leave the pixel alone (menus, letterbox, backdrop).
+    if (d0 > 0.9994 || d0 < 1e-6) { o = vec4(col, 1.0); return; }
+
+    vec3 p0 = pos_from(uv, d0);
+    vec3 px = pos_from(uv + vec2(1.0, 0.0) / u_size, texture(u_depth, uv + vec2(1.0, 0.0) / u_size).r);
+    vec3 py = pos_from(uv + vec2(0.0, 1.0) / u_size, texture(u_depth, uv + vec2(0.0, 1.0) / u_size).r);
+    vec3 n0 = normalize(cross(px - p0, py - p0));
+    if (!all(greaterThan(n0, vec3(-2.0)))) n0 = vec3(0.0, 0.0, 1.0);
+    // If the reconstructed normal is degenerate (flat 2D), skip.
+    if (length(cross(px - p0, py - p0)) < 1e-8) { o = vec4(col, 1.0); return; }
+
+    int rays = u_level >= 2 ? 12 : 6;
+    int steps = u_level >= 2 ? 12 : 8;
+    float maxd = u_level >= 2 ? 0.55 : 0.32;
+    float rot = ign(gl_FragCoord.xy);
+
+    vec3 bounce = vec3(0.0);
+    float ao = 0.0;
+    vec3 up = abs(n0.z) < 0.999 ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 1.0, 0.0);
+    vec3 t = normalize(cross(up, n0));
+    vec3 b = cross(n0, t);
+    float aspect = u_size.x / max(u_size.y, 1.0);
+
+    for (int r = 0; r < 16; r++) {
+        if (r >= rays) break;
+        float u1 = (float(r) + 0.5) / float(rays);
+        float phi = 6.2831853 * (u1 + rot);
+        float ct = sqrt(1.0 - u1);
+        float st = sqrt(u1);
+        vec3 dir = normalize(t * (cos(phi) * ct) + b * (sin(phi) * ct) + n0 * st);
+        vec3 origin = p0 + n0 * (0.004 * abs(p0.z));
+        bool hit = false;
+        vec3 hitc = vec3(0.0);
+        float hitao = 0.0;
+        for (int s = 1; s <= 16; s++) {
+            if (s > steps) break;
+            float tt = (float(s) / float(steps));
+            tt = tt * tt; // denser near the surface: contact shadows / AO
+            vec3 sp = origin + dir * (tt * maxd * abs(p0.z));
+            // Project view-space point back to UV with the same fake projection.
+            vec2 suv = vec2(sp.x / (aspect * max(-sp.z, 1e-4)), sp.y / max(-sp.z, 1e-4));
+            suv = suv * 0.5 + 0.5;
+            if (suv.x < 0.0 || suv.y < 0.0 || suv.x > 1.0 || suv.y > 1.0) break;
+            float ds = texture(u_depth, suv).r;
+            if (ds > 0.9994) continue;
+            vec3 scene = pos_from(suv, ds);
+            float thick = 0.07 * abs(scene.z);
+            if (sp.z > scene.z + 0.0015 * abs(scene.z) && sp.z < scene.z + thick) {
+                hit = true;
+                hitc = texture(u_color, suv).rgb;
+                hitao = 1.0 - tt;
+                break;
+            }
+        }
+        if (hit) {
+            bounce += hitc * max(0.15, dot(n0, dir));
+            ao += hitao;
+        }
+    }
+    bounce /= float(rays);
+    ao /= float(rays);
+    // If almost every ray hits immediately the depth buffer is probably stale
+    // or a fade — keep the original colour instead of washing the frame.
+    float fade = ao > 0.85 ? 0.12 : 1.0;
+    float inten = (u_level >= 2 ? 0.55 : 0.32) * fade;
+    vec3 outc = col * (1.0 - ao * 0.50 * inten) + bounce * 0.40 * inten;
+    o = vec4(clamp(outc, 0.0, 1.0), 1.0);
+}
+)";
+static void rtgi_programs_init(GLuint cvs) {
+    g_rtgi_prog = link(cvs, compile(GL_FRAGMENT_SHADER, kRtgiFS));
+    g_rtgi_u_color = glGetUniformLocation(g_rtgi_prog, "u_color");
+    g_rtgi_u_depth = glGetUniformLocation(g_rtgi_prog, "u_depth");
+    g_rtgi_u_size = glGetUniformLocation(g_rtgi_prog, "u_size");
+    g_rtgi_u_level = glGetUniformLocation(g_rtgi_prog, "u_level");
+}
+static void rtgi_target(int w, int h) {
+    if (g_rtgi_tex && w == g_rtgi_w && h == g_rtgi_h) return;
+    if (!g_rtgi_tex) { glGenTextures(1, &g_rtgi_tex); glGenFramebuffers(1, &g_rtgi_fbo); }
+    glBindTexture(GL_TEXTURE_2D, g_rtgi_tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glBindFramebuffer(GL_FRAMEBUFFER, g_rtgi_fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_rtgi_tex, 0);
+    g_rtgi_w = w;
+    g_rtgi_h = h;
+}
+// Run the GI pass on the EFB into a temp texture and return that texture (or src_tex
+// if RTGI is off / not applicable). 2D/HUD pixels kept by stencil (when present) or
+// by the shader's depth-gate otherwise.
+static GLuint apply_rtgi(GLuint src_tex, uint32_t tex_w, uint32_t tex_h) {
+    const int level = g_post_rtgi.load();
+    if (level <= 0 || !g_rtgi_prog || src_tex != g_efb_color) return src_tex;
+    GLint real_w = (GLint)tex_w, real_h = (GLint)tex_h;
+    glBindTexture(GL_TEXTURE_2D, src_tex);
+    glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &real_w);
+    glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &real_h);
+    if (real_w < 2 || real_h < 2) return src_tex;
+    rtgi_target(real_w, real_h);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_BLEND);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    glColorMask(1, 1, 1, 1);
+    glBindFramebuffer(GL_FRAMEBUFFER, g_rtgi_fbo);
+    glViewport(0, 0, real_w, real_h);
+    // Always start from the original colour, then overwrite 3D pixels with GI.
+    if (g_efb_has_stencil) {
+        glDisable(GL_STENCIL_TEST);
+    }
+    glUseProgram(g_blit_prog);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, src_tex);
+    glBindSampler(0, 0);
+    // Same source rect as blit_rect_to_output uses for a full EFB: y-down in v_uv,
+    // which kBlitFS and the RTGI shader undo when they sample.
+    const float post_full[4] = {0, 1, 1, 0};
+    glUniform1i(g_blit_u_src, 0);
+    glUniform4fv(g_blit_u_rect, 1, post_full);
+    glBindVertexArray(g_copy_vao);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    if (g_efb_has_stencil) {
+        // Keep HUD/2D pixels (stencil == 1) as the original colour.
+        glEnable(GL_STENCIL_TEST);
+        glStencilFunc(GL_EQUAL, 0, 0xFFu);
+        glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+        glStencilMask(0);
+        // Stencil lives on the EFB, not this FBO. We can't test it here.
+        // Composite instead by sampling... we can't sample stencil easily.
+        // So: temporarily bind the EFB as the stencil source? Not allowed across FBOs.
+        // Fall through to a depth-gate-only GI draw; the shader already skips flat/clear
+        // pixels. HUD over 3D is the remaining case -- handled after, below.
+        glDisable(GL_STENCIL_TEST);
+    }
+    glUseProgram(g_rtgi_prog);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, src_tex);
+    glUniform1i(g_rtgi_u_color, 0);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, g_efb_depth);
+    glBindSampler(1, 0);
+    glUniform1i(g_rtgi_u_depth, 1);
+    glUniform2f(g_rtgi_u_size, (float)real_w, (float)real_h);
+    glUniform1i(g_rtgi_u_level, level);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glActiveTexture(GL_TEXTURE0);
+    glBindVertexArray(g_vao);
+    // HUD restore: copy original colour back where stencil == 1, by blitting from
+    // src_tex into g_rtgi_fbo with the EFB's stencil attached as the test.
+    if (g_efb_has_stencil) {
+        // Attach the EFB depth-stencil to this FBO as stencil-only? A texture cannot
+        // be sampled as depth (already done) and attached at the same time in some
+        // drivers. Use a stencil-only blit from the EFB FBO:
+        // Read color from src, write to gi tex, test stencil on EFB.
+        // glBlitFramebuffer does not honour stencil test in all drivers.
+        // Draw a fullscreen quad of the original colour with the EFB FBO bound
+        // (it has colour + stencil) would overwrite 3D pixels too.
+        // Instead: bind g_rtgi_fbo color + EFB depth-stencil, stencil test EQUAL 1,
+        // draw original colour.
+        glBindFramebuffer(GL_FRAMEBUFFER, g_rtgi_fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, efb_depth_attachment(), GL_TEXTURE_2D, g_efb_depth, 0);
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
+            glEnable(GL_STENCIL_TEST);
+            glStencilFunc(GL_EQUAL, 1, 0xFFu);
+            glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+            glStencilMask(0);
+            glUseProgram(g_blit_prog);
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, src_tex);
+            glUniform1i(g_blit_u_src, 0);
+            glUniform4fv(g_blit_u_rect, 1, post_full);
+            glBindVertexArray(g_copy_vao);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+            glDisable(GL_STENCIL_TEST);
+        }
+        // Detach depth-stencil from the GI FBO so later sampling of g_efb_depth is safe.
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, 0, 0);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, 0, 0);
+        glBindVertexArray(g_vao);
+    }
+    return g_rtgi_tex;
+}
+
+
 static void blit_rect_to_output(GLuint src_tex, uint32_t tex_w, uint32_t tex_h, uint32_t rx, uint32_t ry, uint32_t rw, uint32_t rh) {
     glDisable(GL_SCISSOR_TEST);
     glDisable(GL_BLEND);
@@ -2841,6 +3116,7 @@ static void blit_rect_to_output(GLuint src_tex, uint32_t tex_w, uint32_t tex_h, 
     glColorMask(1, 1, 1, 1);
     const int w = g_win_w, h = g_win_h;
     float rect[4] = {(float)rx / tex_w, (float)(ry + rh) / tex_h, (float)(rx + rw) / tex_w, (float)ry / tex_h};
+    src_tex = apply_rtgi(src_tex, tex_w, tex_h);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, src_tex);
     glBindSampler(0, 0);
@@ -2989,6 +3265,8 @@ static uint32_t g_cpu_xfb_w, g_cpu_xfb_h;
 static bool g_cpu_xfb_pending;
 static GLuint g_cpu_xfb_tex;
 static uint32_t g_cpu_xfb_stale = 1000, g_cpu_xfb_shown_w, g_cpu_xfb_shown_h;
+static std::atomic<GcnMovieFrameHook> g_movie_hook{nullptr};
+static bool g_cpu_xfb_run = false;
 extern "C" void gcn_cpu_xfb_capture(uint32_t addr, uint32_t width_px, uint32_t height) {
     if (!height) height = vi_display_height();
     { static int n; if (n++ < 3) LOG(LOG_GX, "cpu xfb capture %08X %ux%u", addr, width_px, height); }
@@ -3005,6 +3283,17 @@ extern "C" void gcn_cpu_xfb_capture(uint32_t addr, uint32_t width_px, uint32_t h
     g_cpu_xfb_pending = true;
     { static int n; if (getenv("GCN_CPU_XFB_RAW") && n++ == 30) { if (FILE* f = fopen(getenv("GCN_CPU_XFB_RAW"), "wb")) { fwrite(g_cpu_xfb.data(), 1, g_cpu_xfb.size(), f); fclose(f); } } }
 }
+
+static bool present_movie_override(int first, int repeat, uint32_t xfb_w, uint32_t xfb_h) {
+    GcnMovieFrameHook fn = g_movie_hook.load();
+    if (!fn) return false;
+    uint32_t ow = xfb_w, oh = xfb_h;
+    unsigned tex = 0;
+    if (!fn(first, repeat, xfb_w, xfb_h, &ow, &oh, &tex) || !tex) return false;
+    blit_rect_to_output((GLuint)tex, ow, oh, 0, 0, ow, oh);
+    return true;
+}
+
 static bool present_cpu_xfb(bool repeat_last) {
     std::vector<uint8_t> rgba;
     uint32_t w, h;
@@ -3017,9 +3306,11 @@ static bool present_cpu_xfb(bool repeat_last) {
             if (repeat_last && g_cpu_xfb_tex && g_cpu_xfb_stale < 8) {
                 g_cpu_xfb_stale++;
                 if (!g_pair_second) g_present_count++;
-                blit_rect_to_output(g_cpu_xfb_tex, g_cpu_xfb_shown_w, g_cpu_xfb_shown_h, 0, 0, g_cpu_xfb_shown_w, g_cpu_xfb_shown_h);
+                if (!present_movie_override(0, 1, g_cpu_xfb_shown_w, g_cpu_xfb_shown_h))
+                    blit_rect_to_output(g_cpu_xfb_tex, g_cpu_xfb_shown_w, g_cpu_xfb_shown_h, 0, 0, g_cpu_xfb_shown_w, g_cpu_xfb_shown_h);
                 return true;
             }
+            g_cpu_xfb_run = false;
             return false;
         }
         g_cpu_xfb_stale = 0;
@@ -3060,7 +3351,10 @@ static bool present_cpu_xfb(bool repeat_last) {
     }
     g_cpu_xfb_shown_w = w;
     g_cpu_xfb_shown_h = h;
-    blit_rect_to_output(g_cpu_xfb_tex, w, h, 0, 0, w, h);
+    const int first = g_cpu_xfb_run ? 0 : 1;
+    g_cpu_xfb_run = true;
+    if (!present_movie_override(first, 0, w, h))
+        blit_rect_to_output(g_cpu_xfb_tex, w, h, 0, 0, w, h);
     return true;
 }
 
@@ -4054,7 +4348,7 @@ bool render_execute_eye(Batch& b, unsigned fbo, int w, int h, bool do_copies) {
     const float surround = morph ? g_morph * g_morph : 1.0f;
     glClearColor(bg[0] * surround, bg[1] * surround, bg[2] * surround, 1);
     clear_depth(1.0f);
-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | (g_efb_has_stencil ? GL_STENCIL_BUFFER_BIT : 0));
     glBindVertexArray(g_vao);
     glBindBuffer(GL_ARRAY_BUFFER, g_vbo);
     // GL_CLIP_DISTANCE0, which ES knows only by its extension's name.
@@ -4197,7 +4491,7 @@ bool render_execute_eye(Batch& b, unsigned fbo, int w, int h, bool do_copies) {
             if (g_cur_flat3d && !flat3d_cleared) {
                 flat3d_cleared = true;
                 glDepthMask(GL_TRUE);
-                glClear(GL_DEPTH_BUFFER_BIT);
+                glClear(GL_DEPTH_BUFFER_BIT | (g_efb_has_stencil ? GL_STENCIL_BUFFER_BIT : 0));
                 gl_state_invalidate();
             }
             g_cur_screen = g_screen.empty() ? 0 : g_screen[c.state];
@@ -4814,3 +5108,5 @@ bool render_execute_stereo_pair(Batch& b, unsigned fbo_l, unsigned fbo_r, float 
 extern "C" void gcn_set_post(int aa, int preset) { gx::g_post_aa = aa; gx::g_post_preset = preset; }
 extern "C" void gcn_set_internal_scale(int scale) { gx::g_req_scale = scale < 1 ? 1 : scale > 4 ? 4 : scale; }
 extern "C" void gcn_set_output_max_height(int lines) { gx::g_out_max_h = lines; }
+extern "C" void gcn_set_rtgi(int level) { gx::g_post_rtgi = level < 0 ? 0 : level > 2 ? 2 : level; }
+extern "C" void gcn_set_movie_frame_hook(GcnMovieFrameHook fn) { gx::g_movie_hook = fn; }

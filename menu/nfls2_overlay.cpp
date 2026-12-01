@@ -32,19 +32,25 @@ const char* gc_card_paths_summary(void) { return "Slot A: saves/memcard_a.raw"; 
 // ---- settings: saves/nfls2_settings.ini, written when they change ----
 // preset 0 none / 1 scanlines / 2 CRT / 3 sharpen; aa 0 off / 1 FXAA; scale 1..4 (internal
 // resolution; above the output it is supersampling, resolved down to at most 1080 lines);
-// prompts 0 Xbox / 1 GameCube.
-struct Settings { int preset = 0, aa = 1, scale = 2, prompts = 0, volume = 100; };
+// prompts 0 Xbox / 1 GameCube; hdui 0 off / 1 on; rtgi 0 off / 1 subtle / 2 high.
+struct Settings { int preset = 0, aa = 1, scale = 2, prompts = 0, hdui = 0, rtgi = 0, volume = 100; };
 static Settings g_set, g_saved;
 static const char* kSettings = "saves/nfls2_settings.ini";
 static const char* kPresetNames[] = {"None (sharp)", "Scanlines", "CRT (mask + scanlines)", "Sharpen"};
 static constexpr int kPresets = 4;
 
-extern "C" void nfls2_prompts_apply(int xbox);  // nfls2_prompts.cpp
+extern "C" void nfls2_prompts_apply(int xbox);
+extern "C" void nfls2_tex_install();
+extern "C" void nfls2_tex_set_hd_ui(int on);
+extern "C" int  nfls2_tex_hd_ui_available(void);
+extern "C" void nfls2_video_install();
 
 static void apply_all(const Settings& s, const Settings* before) {
     if (!before || before->aa != s.aa || before->preset != s.preset) gcn_set_post(s.aa, s.preset);
     if (!before || before->scale != s.scale) gcn_set_internal_scale(s.scale);
     if (!before || before->prompts != s.prompts) nfls2_prompts_apply(s.prompts == 0);
+    if (!before || before->hdui != s.hdui) nfls2_tex_set_hd_ui(s.hdui);
+    if (!before || before->rtgi != s.rtgi) gcn_set_rtgi(s.rtgi);
 }
 static void settings_load() {
     if (FILE* f = fopen(kSettings, "r")) {
@@ -55,6 +61,8 @@ static void settings_load() {
             else if (sscanf(line, "aa=%d", &v) == 1 && v >= 0 && v <= 1) g_set.aa = v;
             else if (sscanf(line, "scale=%d", &v) == 1 && v >= 1 && v <= 4) g_set.scale = v;
             else if (sscanf(line, "prompts=%d", &v) == 1 && v >= 0 && v <= 1) g_set.prompts = v;
+            else if (sscanf(line, "hdui=%d", &v) == 1 && v >= 0 && v <= 1) g_set.hdui = v;
+            else if (sscanf(line, "rtgi=%d", &v) == 1 && v >= 0 && v <= 2) g_set.rtgi = v;
             else if (sscanf(line, "volume=%d", &v) == 1) g_set.volume = v;
         }
         fclose(f);
@@ -70,8 +78,8 @@ static void settings_sync() {
     apply_all(g_set, &g_saved);
     g_saved = g_set;
     if (FILE* f = fopen(kSettings, "w")) {
-        fprintf(f, "preset=%d\naa=%d\nscale=%d\nprompts=%d\nvolume=%d\n", g_set.preset, g_set.aa, g_set.scale,
-                g_set.prompts, g_set.volume);
+        fprintf(f, "preset=%d\naa=%d\nscale=%d\nprompts=%d\nhdui=%d\nrtgi=%d\nvolume=%d\n",
+                g_set.preset, g_set.aa, g_set.scale, g_set.prompts, g_set.hdui, g_set.rtgi, g_set.volume);
         fclose(f);
     }
 }
@@ -107,6 +115,10 @@ const char* gc_port_value(int which) {
         snprintf(buf, sizeof buf, "%dx (%dp)%s", g_set.scale, 528 * g_set.scale, g_set.scale > 2 ? " SSAA" : "");
         return buf;
     case 2: return g_set.prompts == 0 ? "Xbox" : "GameCube";
+    case 3:
+        if (!g_set.hdui) return nfls2_tex_hd_ui_available() ? "Off" : "Off (no pack)";
+        return "On";
+    case 4: return g_set.rtgi == 2 ? "High" : (g_set.rtgi == 1 ? "Subtle" : "Off");
     }
     return "";
 }
@@ -115,9 +127,14 @@ void gc_port_adjust(int which, int dir) {
     case 0: g_set.aa ^= 1; break;
     case 1: g_set.scale = ((g_set.scale - 1 + (dir >= 0 ? 1 : 3)) % 4) + 1; break;
     case 2: g_set.prompts ^= 1; break;
+    case 3: g_set.hdui ^= 1; break;
+    case 4: g_set.rtgi = (g_set.rtgi + (dir >= 0 ? 1 : 2)) % 3; break;
     }
 }
-uint32_t gc_port_signature(void) { return (uint32_t)(g_set.aa | g_set.scale << 2 | g_set.prompts << 5 | g_set.preset << 6); }
+uint32_t gc_port_signature(void) {
+    return (uint32_t)(g_set.aa | g_set.scale << 2 | g_set.prompts << 5 | g_set.preset << 6 |
+                      g_set.hdui << 10 | g_set.rtgi << 11);
+}
 }
 
 static SDL_Window* g_win;
@@ -130,6 +147,8 @@ static void ov_init(SDL_Window* win) {
     SDL_SetWindowTitle(win, "NFL Street 2 Recomp");
     g_win = win;
     gc_shaders_init(nullptr);
+    nfls2_tex_install();
+    nfls2_video_install();
     settings_load();
     gc_menu_init();
     if (getenv("NFLS2_MENU_OPEN")) gc_menu_set_open(1);  // for headless screenshots of the panel

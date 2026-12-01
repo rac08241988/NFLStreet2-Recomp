@@ -1,0 +1,7 @@
+stb_image.h / stb_image_write.h
+Copyright (c) Sean Barrett
+
+This software is available under a choice of two licenses: public domain,
+or the MIT license. This project treats them as public domain / MIT dual
+licensed. See the notices at the top of menu/third_party/stb_image.h and
+menu/third_party/stb_image_write.h.

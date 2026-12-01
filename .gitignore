@@ -13,3 +13,9 @@ saves/
 *.wav
 *.png.bak
 dist/
+# Local HD pack (copyrighted game video/textures — never commit)
+videos/
+textures/
+*.mpg
+*.mp4
+hd-assets/

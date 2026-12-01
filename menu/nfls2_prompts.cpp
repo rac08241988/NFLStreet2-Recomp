@@ -3,10 +3,9 @@
 // each showing the Xbox button that performs that action under the port's mapping.
 #include <cstdint>
 #include <cstring>
-#include "overlay.h"
 #include "prompts_rgba.h"
 
-static void replace(uint64_t hash, uint32_t level, uint32_t w, uint32_t h, uint32_t* rgba) {
+void nfls2_prompts_paint(uint64_t hash, uint32_t level, uint32_t w, uint32_t h, uint32_t* rgba) {
     for (const PromptArt& a : kPromptArt) {
         if (a.hash != hash) continue;
         // Point-sample the art to this level's size (level 0 is the art's own size).
@@ -18,6 +17,5 @@ static void replace(uint64_t hash, uint32_t level, uint32_t w, uint32_t h, uint3
     }
 }
 
-extern "C" void nfls2_prompts_apply(int xbox) {
-    gcn_set_texture_replacer(xbox ? replace : nullptr);
-}
+extern "C" void nfls2_tex_set_prompts(int xbox_on);
+extern "C" void nfls2_prompts_apply(int xbox) { nfls2_tex_set_prompts(xbox); }

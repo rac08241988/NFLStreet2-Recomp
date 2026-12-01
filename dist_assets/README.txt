@@ -31,6 +31,8 @@ Port menu (fast side panel; arrows/d-pad move, Left/Right/A change, B or Esc clo
                   down. Output is always capped at 1080 lines and 60 fps.
   Button Prompts  Xbox (default) / GameCube. Xbox shows the button that does that action with this
                   mapping (e.g. the game's B prompt shows X).
+  HD UI           On / Off (default Off). Needs a local textures\hd_ui pack next to the exe.
+  Ray-Traced Lighting  Off (default) / Subtle / High. Built-in screen-space GI, not ReShade.
   Output, Volume, Memory Card, Disc, Controllers: info / master volume.
   Settings are saved in saves\nfls2_settings.ini.
   Widescreen: use the game's own Options (16:9). The picture always fills the window (no black bars).
@@ -39,9 +41,16 @@ Saves
   Memory card slot A = saves\memcard_a.raw. Copy it to back up profiles.
   saves\inputs\ holds an input log per session (safe to delete); saves\shaders.bin is a shader cache.
 
+Optional HD pack (not in this zip; copyrighted game media, keep it with your install only):
+  Unzip it next to this exe so you have videos\intro.mpg (MPEG-1 replacement intro;
+  the game's own audio still plays) and textures\hd_ui\*.png. intro.mp4 is a preview
+  copy; the port only plays the .mpg. If the pack is missing, the disc movie and
+  textures are used unchanged.
+
 Known: first run compiles shaders (brief stutters). DLAA is not possible on OpenGL; use 2x-4x + FXAA.
 
 Licenses: licenses\ (port MIT; gcn-recomp MIT; SDL2 zlib; FXAA BSD-3 (Armin Ronacher); llvm-mingw runtime
-libc++/libunwind Apache-2.0 with LLVM exception; DejaVu fonts license for the prompt-art lettering).
+libc++/libunwind Apache-2.0 with LLVM exception; DejaVu fonts license for the prompt-art lettering;
+pl_mpeg MIT; stb public domain / MIT).
 Button prompt art is original (Xbox-style, not Microsoft assets). Icon: EA's NFL Street 2 USA box art.
 NFL Street 2 is (c) Electronic Arts. This project is not affiliated with EA, the NFL or Nintendo.

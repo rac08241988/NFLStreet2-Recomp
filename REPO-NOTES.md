@@ -6,14 +6,16 @@ What goes in a public repo (no game files — rac08241988 house rule):
 - `CMakeLists.txt`, `cmake/toolchain-llvm-mingw-x64.cmake`
 - `analysis/` (symbols.txt, splits.txt, overrides.txt, config.yml, gen_symbols.py — names/addresses only, from the
   nflstreet2 decomp; no code bytes), `recomp/` (patches/hle/idle/names/special_calls tables)
-- `menu/` (port overlay: kit fast menu adapted to GL 3.3 core, settings glue, Xbox prompt replacer + prompts_rgba.h, icon_rgba.h)
+- `menu/` (port overlay: kit fast menu adapted to GL 3.3 core, settings glue, Xbox prompt replacer + prompts_rgba.h, icon_rgba.h,
+  HD UI loader, MPEG-1 intro player + pl_mpeg/stb third_party; no game textures or videos)
 - `setup/` (Windows setup/launcher exe: disc check, pinned portable toolchain download, rebuild from the user's disc, launch)
 - `tools/gen_prompts.py` (regenerates the original Xbox-style prompt art), `scripts/make_release_zip.sh`, `dist_assets/README.txt`
 - `assets/` (icon.png/.ico from the USA box art, nflstreet2.rc) — box art is EA's artwork; keep or swap per repo policy
 - `gcn-recomp-local.patch` (our changes to gcn-recomp 9e93f1bb; apply on a clone, or fork) and `.gitignore`
 - PROGRESS.md / ASSESSMENT.md / this file
 Never: `work/` (main.dol + split objects), `build*/` (generated C = recompiled game code, exes), `tmp/` (RAM dumps,
-frame dumps), `saves/`, any disc image, screenshots only if repo policy allows game imagery.
+frame dumps), `saves/`, any disc image, `videos/`, `textures/hd_ui/`, intro.mpg/.mp4, dumped or upscaled game
+textures, the local HD asset pack zip, screenshots only if repo policy allows game imagery.
 
 Build (Linux): clone gcn-recomp at 9e93f1bb into `gcn-recomp/`, `git apply ../gcn-recomp-local.patch`, then
 `cmake -S . -B build -G Ninja -DGAME_ISO=/path/GN7E69.iso && ninja -C build nflstreet2`
@@ -33,7 +35,11 @@ gcn-recomp changes (MIT upstream, all in gcn-recomp-local.patch), each candidate
    GCN_FPS_LOG, GCN_CPU_XFB_LOG. Output post chain (render_gl.cpp): internal scale 1-4x box-resolved to output
    (max 1080 lines, fills the window, no letterbox), FXAA (glsl-fxaa BSD-3) + presets: gcn_set_post,
    gcn_set_internal_scale, gcn_set_output_max_height. Texture replacer hook by texture hash
-   (gcn_set_texture_replacer / gcn_texture_cache_flush, texture.cpp) used for the Xbox prompts.
+   (gcn_set_texture_replacer / gcn_texture_cache_flush, texture.cpp) used for the Xbox prompts
+   and the local HD UI pack. CPU-XFB movie-frame hook (gcn_set_movie_frame_hook) presents a
+   local videos/intro.mpg at the replacement's native resolution. Native screen-space RTGI
+   (gcn_set_rtgi 0/1/2) using the EFB depth and color buffers; 2D/HUD is depth-gated and
+   stencil-restored when a packed depth-stencil buffer is available. Not ReShade.
    (The old aspect/widescreen override was removed: the game's own 16:9 option drives widescreen.)
 6. Portability: `#include <cstdlib>` in runtime.h / cmd.cpp / texture.cpp / heap_trace.cpp (mingw build broke without).
 

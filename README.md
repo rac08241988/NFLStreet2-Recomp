@@ -22,12 +22,19 @@ own disc image: NFL Street 2 (USA), disc ID `GN7E69`, `.iso` or `.ciso`
   window (no black bars). F11 / Alt+Enter for borderless fullscreen.
 - Memory card saves next to the exe (`saves\memcard_a.raw`); settings in
   `saves\nfls2_settings.ini`.
+- Optional local HD intro: put a `videos\intro.mpg` (MPEG-1) next to the exe
+  and the port plays that picture in place of the disc movie, with the game's
+  own audio and timing. Falls back to the disc movie if the file is missing.
+- Optional local HD UI pack: `textures\hd_ui\` (hash-named PNGs), toggled
+  with **HD UI** in the fast menu. Xbox button prompts still win when enabled.
+- Optional native screen-space ray-traced lighting (Off / Subtle / High,
+  default Off) built into the OpenGL 3.3 renderer. Not ReShade.
 - EA intro/FMV movies, loading screens and menus fixed in the runtime
   (CPU-written XFB, heap-generated PPC code, TMEM preloads).
 
 ## Play on Windows (no coding needed)
 
-1. Download `NFLStreet2-GCRecomp-windows-x64-v1.0.0.zip` from the
+1. Download `NFLStreet2-GCRecomp-windows-x64-v1.1.0.zip` from the
    [Releases](https://github.com/rac08241988/NFLStreet2-Recomp/releases) page and
    unzip it somewhere writable (not Program Files).
 2. Put your disc image in the `rom\` folder, or skip this and pick it in step 3.
@@ -36,6 +43,11 @@ own disc image: NFL Street 2 (USA), disc ID `GN7E69`, `.iso` or `.ciso`
    SHA-256 pinned) into `toolchain\`, recompiles the game into `build\` (a few
    minutes) and starts it.
 4. Next time, just run `NFLStreet2Recomp.exe`.
+
+An optional local HD asset pack (upscaled intro + UI textures, taken from your
+own disc) can be unzipped next to the exe so you have `videos\intro.mpg` and
+`textures\hd_ui\`. That pack is not in this repository or the release zip —
+it is copyrighted game media and stays with your install only.
 
 `NFLStreet2Recomp.exe --rebuild` rebuilds; `set NFLS2_CONSOLE=1` shows the game's
 log console. Needs Windows 10 1803+ (built-in `curl.exe` / `tar.exe`). The zip
@@ -71,6 +83,8 @@ sees an idle pad while the menu is open.
 | Anti-aliasing | FXAA (default) / Off |
 | Internal res | 1x–4x (2x default); above output size it is supersampled down |
 | Button Prompts | Xbox (default) / GameCube |
+| HD UI | On / Off (default Off; needs a local `textures\hd_ui` pack) |
+| Ray-Traced Lighting | Off (default) / Subtle / High. Native screen-space GI + contact shadows, no ReShade. |
 | Output | fills window, max 1080p / 60 |
 | Volume | master volume |
 | Memory Card / Disc / Controllers | info |
@@ -123,7 +137,8 @@ The setup/launcher source is `setup/nfls2_setup.cpp`.
 
 `gcn-recomp/` is gcn-recomp at `9e93f1bb` with `gcn-recomp-local.patch` applied
 (tlbie fix, CPU-written XFB present, heap-generated code interpreter, TMEM
-preloads, overlay/post-processing/texture-replacement hooks, mingw portability).
+preloads, overlay/post-processing/texture-replacement hooks, HD movie-frame hook,
+native screen-space RTGI, mingw portability).
 
 ## Disc identity
 
@@ -143,6 +158,8 @@ preloads, overlay/post-processing/texture-replacement hooks, mingw portability).
 - FXAA shader from [glsl-fxaa](https://github.com/mattdesl/glsl-fxaa) (BSD-3, © 2011 Armin Ronacher).
 - [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) runtime (Apache-2.0 with LLVM exception).
 - DejaVu fonts (prompt-art lettering).
+- [pl_mpeg](https://github.com/phoboslab/pl_mpeg) by Dominic Szablewski (MIT).
+- [stb](https://github.com/nothings/stb) by Sean Barrett (public domain / MIT).
 - Symbol names from the community NFL Street 2 decomp work.
 
 ## License

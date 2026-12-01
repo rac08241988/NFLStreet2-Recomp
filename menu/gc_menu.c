@@ -12,13 +12,15 @@
 #include <string.h>
 #include <SDL.h>
 
-enum { PANEL_W = 380, ROW_H = 22, PAD = 16, TITLE_H = 36 };
+enum { PANEL_W = 420, ROW_H = 22, PAD = 16, TITLE_H = 36 };
 
 enum {
   ROW_SHADER = 0,
   ROW_AA,
   ROW_SCALE,
   ROW_PROMPTS,
+  ROW_HDUI,
+  ROW_RTGI,
   ROW_RES,
   ROW_VOLUME,
   ROW_CARD,
@@ -246,6 +248,8 @@ static void adjust(int dir) {
     case ROW_AA:
     case ROW_SCALE:
     case ROW_PROMPTS:
+    case ROW_HDUI:
+    case ROW_RTGI:
       gc_port_adjust(row - ROW_AA, dir);
       break;
     case ROW_RES:
@@ -328,7 +332,7 @@ static void raster_panel(int w, int h) {
 
   char line[192], value[128];
   const char *labels[ROW_COUNT] = {
-    "Shader", "Anti-aliasing", "Internal res", "Button Prompts", "Output", "Volume", "Memory Card", "Disc", "Controllers"
+    "Shader", "Anti-aliasing", "Internal res", "Button Prompts", "HD UI", "Ray-Traced Lighting", "Output", "Volume", "Memory Card", "Disc", "Controllers"
   };
   for (int i = 0; i < ROW_COUNT; i++) {
     int y = TITLE_H + 8 + i * ROW_H;
@@ -346,6 +350,8 @@ static void raster_panel(int w, int h) {
       case ROW_AA:
       case ROW_SCALE:
       case ROW_PROMPTS:
+      case ROW_HDUI:
+      case ROW_RTGI:
         snprintf(value, sizeof value, "%s", gc_port_value(i - ROW_AA));
         break;
       case ROW_RES:
@@ -368,7 +374,7 @@ static void raster_panel(int w, int h) {
     }
     snprintf(line, sizeof line, "%s", labels[i]);
     draw_text(panel_px, w, h, PAD, y, line, 220, 220, 230);
-    draw_text(panel_px, w, h, PAD + 130, y, value, 180, 220, 180);
+    draw_text(panel_px, w, h, PAD + 168, y, value, 180, 220, 180);
   }
   if (toast[0] && SDL_GetTicks() < toast_until) {
     draw_text(panel_px, w, h, PAD, h - 28, toast, 255, 220, 120);
