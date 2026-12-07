@@ -24,7 +24,7 @@
 #include <string>
 #include <vector>
 
-static const char* kVersion = "1.0.0";
+static const char* kVersion = "1.2.0";
 static const char* kDiscId = "GN7E69";
 static const char* kDiscMd5 = "6ac216d88f4c833b0cb2fd9424264dce";
 

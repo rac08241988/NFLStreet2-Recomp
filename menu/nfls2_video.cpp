@@ -35,14 +35,14 @@ struct Player {
 
 Player g_p;
 
-static std::string base_dir() {
-    if (char* b = SDL_GetBasePath()) { std::string s = b; SDL_free(b); return s; }
-    return {};
-}
+extern "C" const char* nfls2_root(void);
+extern "C" void nfls2_log(const char* fmt, ...);
+extern "C" FILE* nfls2_fopen(const char* path, const char* mode);
+static std::string base_dir() { return nfls2_root(); }
 
 static bool file_ok(const std::string& p) {
     if (p.empty()) return false;
-    FILE* f = fopen(p.c_str(), "rb");
+    FILE* f = nfls2_fopen(p.c_str(), "rb");
     if (!f) return false;
     fclose(f);
     return true;
@@ -52,6 +52,7 @@ static std::string find_intro() {
     const char* env = getenv("NFLS2_INTRO");
     if (env && file_ok(env)) return env;
     const std::string base = base_dir();
+    nfls2_log("[video] looking for videos/intro.mpg under install root %s", base.c_str());
     const char* names[] = {
         "videos/intro.mpg", "videos/intro.mpeg", "videos/intro.mp4",
         "videos/movie.mpg", "videos/movie.mpeg", "intro.mpg", nullptr
@@ -65,7 +66,7 @@ static std::string find_intro() {
 
 // MPEG-1 program streams start with 00 00 01 BA; an H.264 MP4 starts with a size+'ftyp'.
 static bool looks_like_mpeg1(const std::string& path) {
-    FILE* f = fopen(path.c_str(), "rb");
+    FILE* f = nfls2_fopen(path.c_str(), "rb");
     if (!f) return false;
     unsigned char b[12] = {};
     size_t n = fread(b, 1, sizeof b, f);
@@ -92,7 +93,7 @@ static bool open_player() {
         g_p.tried = true;
         g_p.path = find_intro();
         if (g_p.path.empty()) {
-            fprintf(stderr, "[video] no videos/intro.mpg (disc movie will play)\n");
+            nfls2_log("[video] no videos/intro.mpg found (disc movie will play)");
             return false;
         }
         if (!looks_like_mpeg1(g_p.path)) {
@@ -102,9 +103,15 @@ static bool open_player() {
         }
     }
     if (g_p.path.empty()) return false;
-    g_p.plm = plm_create_with_filename(g_p.path.c_str());
+    FILE* vf = nfls2_fopen(g_p.path.c_str(), "rb");
+    if (!vf) {
+        nfls2_log("[video] cannot open %s (fopen failed); disc movie will play", g_p.path.c_str());
+        return false;
+    }
+    g_p.plm = plm_create_with_file(vf, 1);  // pl_mpeg owns + closes the FILE; UTF-8 safe on Windows
     if (!g_p.plm) {
-        fprintf(stderr, "[video] failed to open %s\n", g_p.path.c_str());
+        fclose(vf);
+        nfls2_log("[video] pl_mpeg could not parse %s (not a valid MPEG-1 program stream?); disc movie will play", g_p.path.c_str());
         return false;
     }
     plm_set_audio_enabled(g_p.plm, 0);  // game audio keeps the original timing
@@ -129,8 +136,8 @@ static bool open_player() {
         double v = atof(hz);
         if (v >= 15.0 && v <= 75.0) g_p.xfb_hz = v;
     }
-    fprintf(stderr, "[video] replacing movies with %s (%dx%d @ %.3f fps)\n",
-            g_p.path.c_str(), g_p.w, g_p.h, g_p.fps);
+    nfls2_log("[video] replacing movies with %s (%dx%d @ %.3f fps)",
+              g_p.path.c_str(), g_p.w, g_p.h, g_p.fps);
     return true;
 }
 

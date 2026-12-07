@@ -34,7 +34,7 @@ gcn_add_game(
 if(TARGET nflstreet2)
   target_sources(nflstreet2 PRIVATE
     menu/nfls2_overlay.cpp menu/gc_menu.c menu/nfls2_prompts.cpp
-    menu/nfls2_textures.cpp menu/nfls2_video.cpp menu/nfls2_stb.cpp)
+    menu/nfls2_paths.cpp menu/nfls2_textures.cpp menu/nfls2_video.cpp menu/nfls2_stb.cpp)
   target_include_directories(nflstreet2 PRIVATE
     ${CMAKE_SOURCE_DIR}/menu ${GCN_RECOMP_PATH}/runtime ${GCN_RECOMP_PATH}/runtime/gx/glad/include)
   if(WIN32)

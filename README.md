@@ -19,12 +19,19 @@ own disc image: NFL Street 2 (USA), disc ID `GN7E69`, `.iso` or `.ciso`
 - Anti-aliasing: internal resolution 1x–4x (supersampled down; SSAA) plus FXAA,
   with shader presets (Scanlines, CRT, Sharpen). Output capped at 1080p / 60 fps.
 - Widescreen through the game's own 16:9 option; the picture always fills the
-  window (no black bars). F11 / Alt+Enter for borderless fullscreen.
+  window (no black bars). Starts in borderless fullscreen by default; **Display:
+  Fullscreen / Windowed** in the fast menu (saved), F11 / Alt+Enter also toggle.
 - Memory card saves next to the exe (`saves\memcard_a.raw`); settings in
   `saves\nfls2_settings.ini`.
 - Optional local HD intro: put a `videos\intro.mpg` (MPEG-1) next to the exe
   and the port plays that picture in place of the disc movie, with the game's
   own audio and timing. Falls back to the disc movie if the file is missing.
+- Everything optional is found relative to the **install folder** (the folder that has
+  `videos\`, `textures\`, `rom\`, `saves\`), not the working directory, so launching
+  the game exe from a launcher, shortcut or other folder works. The log is
+  `saves\nfls2_runtime.log`.
+- **Texture dumper** (v1.2.0): fast-menu **Dump Textures: On / Off** (default Off) writes each
+  unique texture the game loads to `textures\dumped\<16-hex-hash>.png`; see "HD texture packs".
 - Optional local HD UI pack: `textures\hd_ui\` (hash-named PNGs), toggled
   with **HD UI** in the fast menu. Xbox button prompts still win when enabled.
 - Optional native screen-space ray-traced lighting (Off / Subtle / High,
@@ -34,7 +41,7 @@ own disc image: NFL Street 2 (USA), disc ID `GN7E69`, `.iso` or `.ciso`
 
 ## Play on Windows (no coding needed)
 
-1. Download `NFLStreet2-GCRecomp-windows-x64-v1.1.0.zip` from the
+1. Download `NFLStreet2-GCRecomp-windows-x64-v1.2.0.zip` from the
    [Releases](https://github.com/rac08241988/NFLStreet2-Recomp/releases) page and
    unzip it somewhere writable (not Program Files).
 2. Put your disc image in the `rom\` folder, or skip this and pick it in step 3.
@@ -85,12 +92,30 @@ sees an idle pad while the menu is open.
 | Button Prompts | Xbox (default) / GameCube |
 | HD UI | On / Off (default Off; needs a local `textures\hd_ui` pack) |
 | Ray-Traced Lighting | Off (default) / Subtle / High. Native screen-space GI + contact shadows, no ReShade. |
+| Display | Fullscreen (default) / Windowed |
+| Dump Textures | Off (default) / On: writes `textures\dumped\<hash>.png` |
 | Output | fills window, max 1080p / 60 |
 | Volume | master volume |
 | Memory Card / Disc / Controllers | info |
 
 DLAA is an NVIDIA DirectX/Vulkan feature and is not available on this OpenGL
 renderer; 2x–4x internal resolution plus FXAA is the alternative.
+
+## HD texture packs (dump, upscale, drop back in)
+
+1. Turn **Dump Textures** On in the fast menu and play through the screens you want to
+   improve. Each unique texture is saved once as `textures\dumped\<16-hex-hash>.png`
+   (original size, RGBA). Turn it Off again afterwards (it writes files as it goes).
+2. Upscale the PNGs with any tool you like (AI upscaler, Lanczos, ...). Keep the file name.
+3. Copy the upscaled PNGs into `textures\hd_ui\` (same `<hash>.png` name; any size,
+   e.g. 2x or 4x), set **HD UI: On**. The dumper uses exactly the same hash as the
+   `textures\hd_ui` lookup, so files drop straight in. `<hash>_<w>x<h>.png` also works.
+
+Dumping every texture from the disc in one shot (an offline "Dump All Disc Textures") is
+not offered: the lookup hash is computed over the GameCube's own tiled texture bytes and,
+for palette (CI) textures, over only the palette entries the draw actually uses, so it exists
+only at run time; the disc's EA archives would also need a separate format parser. Use the
+runtime dumper while playing instead.
 
 ## Tested On
 

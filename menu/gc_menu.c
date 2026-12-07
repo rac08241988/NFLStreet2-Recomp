@@ -21,6 +21,8 @@ enum {
   ROW_PROMPTS,
   ROW_HDUI,
   ROW_RTGI,
+  ROW_FULLSCREEN,
+  ROW_DUMP,
   ROW_RES,
   ROW_VOLUME,
   ROW_CARD,
@@ -250,6 +252,8 @@ static void adjust(int dir) {
     case ROW_PROMPTS:
     case ROW_HDUI:
     case ROW_RTGI:
+    case ROW_FULLSCREEN:
+    case ROW_DUMP:
       gc_port_adjust(row - ROW_AA, dir);
       break;
     case ROW_RES:
@@ -332,7 +336,7 @@ static void raster_panel(int w, int h) {
 
   char line[192], value[128];
   const char *labels[ROW_COUNT] = {
-    "Shader", "Anti-aliasing", "Internal res", "Button Prompts", "HD UI", "Ray-Traced Lighting", "Output", "Volume", "Memory Card", "Disc", "Controllers"
+    "Shader", "Anti-aliasing", "Internal res", "Button Prompts", "HD UI", "Ray-Traced Lighting", "Display", "Dump Textures", "Output", "Volume", "Memory Card", "Disc", "Controllers"
   };
   for (int i = 0; i < ROW_COUNT; i++) {
     int y = TITLE_H + 8 + i * ROW_H;
@@ -352,6 +356,8 @@ static void raster_panel(int w, int h) {
       case ROW_PROMPTS:
       case ROW_HDUI:
       case ROW_RTGI:
+    case ROW_FULLSCREEN:
+    case ROW_DUMP:
         snprintf(value, sizeof value, "%s", gc_port_value(i - ROW_AA));
         break;
       case ROW_RES:

@@ -22,6 +22,10 @@
 
 void nfls2_prompts_paint(uint64_t hash, uint32_t level, uint32_t w, uint32_t h, uint32_t* rgba);
 
+extern "C" const char* nfls2_root(void);
+extern "C" void nfls2_log(const char* fmt, ...);
+extern "C" FILE* nfls2_fopen(const char* path, const char* mode);
+
 namespace {
 
 std::atomic<int> g_xbox{1};
@@ -39,19 +43,13 @@ static void write_png_func(void* ctx, void* data, int size) {
     fwrite(data, 1, (size_t)size, (FILE*)ctx);
 }
 
-static std::string base_dir() {
-    if (char* b = SDL_GetBasePath()) {
-        std::string s = b;
-        SDL_free(b);
-        return s;
-    }
-    return std::string();
-}
+static std::string base_dir() { return nfls2_root(); }
+std::atomic<int> g_dump_on{0};
 
 static std::string first_existing(const std::vector<std::string>& cands) {
     for (const auto& c : cands) {
         std::error_code ec;
-        if (!c.empty() && std::filesystem::is_directory(c, ec)) return c;
+        if (!c.empty() && std::filesystem::is_directory(std::filesystem::u8path(c), ec)) return c;
     }
     return {};
 }
@@ -72,7 +70,7 @@ static bool load_png_file(const std::filesystem::path& p, Img& out) {
     auto sz = std::filesystem::file_size(p, ec);
     if (ec || sz == 0 || sz > 64u * 1024u * 1024u) return false;
     std::vector<uint8_t> buf((size_t)sz);
-    FILE* f = fopen(p.string().c_str(), "rb");
+    FILE* f = nfls2_fopen(reinterpret_cast<const char*>(p.u8string().c_str()), "rb");
     if (!f) return false;
     size_t n = fread(buf.data(), 1, buf.size(), f);
     fclose(f);
@@ -100,15 +98,15 @@ static void ensure_pack() {
         base + "textures/hd_ui/",
     });
     const char* denv = getenv("NFLS2_TEXDUMP");
-    if (denv && denv[0]) g_dump_dir = denv;
-    else if (getenv("GCN_TEXDUMP")) g_dump_dir = getenv("GCN_TEXDUMP");
+    if (denv && denv[0]) { g_dump_dir = denv; g_dump_on = 1; }
+    else g_dump_dir = base + "textures/dumped";
     if (g_pack_dir.empty()) {
-        fprintf(stderr, "[hd-ui] no pack at textures/hd_ui (HD UI will fall back to disc art)\n");
+        nfls2_log("[hd-ui] no pack at %stextures/hd_ui (HD UI will fall back to disc art)", base.c_str());
         return;
     }
     int n = 0;
     std::error_code ec;
-    for (auto it = std::filesystem::recursive_directory_iterator(g_pack_dir, ec);
+    for (auto it = std::filesystem::recursive_directory_iterator(std::filesystem::u8path(g_pack_dir), ec);
          it != std::filesystem::recursive_directory_iterator(); ++it) {
         if (ec) break;
         if (!it->is_regular_file(ec)) continue;
@@ -122,19 +120,19 @@ static void ensure_pack() {
         g_pack[hsh] = std::move(img);
         n++;
     }
-    fprintf(stderr, "[hd-ui] loaded %d textures from %s\n", n, g_pack_dir.c_str());
+    nfls2_log("[hd-ui] loaded %d textures from %s", n, g_pack_dir.c_str());
 }
 
 static void dump_one(uint64_t hash, uint32_t w, uint32_t h, const uint32_t* rgba) {
-    if (g_dump_dir.empty()) return;
+    if (!g_dump_on.load() || g_dump_dir.empty()) return;
     if (g_dumped[hash]) return;
     g_dumped[hash] = 1;
     std::error_code ec;
-    std::filesystem::create_directories(g_dump_dir, ec);
+    std::filesystem::create_directories(std::filesystem::u8path(g_dump_dir), ec);
     char name[80];
-    snprintf(name, sizeof name, "%016llx_%ux%u.png", (unsigned long long)hash, w, h);
+    snprintf(name, sizeof name, "%016llx.png", (unsigned long long)hash);
     std::string path = g_dump_dir + "/" + name;
-    FILE* f = fopen(path.c_str(), "wb");
+    FILE* f = nfls2_fopen(path.c_str(), "wb");
     if (!f) return;
     stbi_write_png_to_func(write_png_func, f, (int)w, (int)h, 4, rgba, (int)w * 4);
     fclose(f);
@@ -220,6 +218,16 @@ int nfls2_tex_hd_ui_available(void) {
     std::lock_guard<std::mutex> lk(g_mu);
     ensure_pack();
     return g_pack.empty() ? 0 : 1;
+}
+void nfls2_tex_set_dump(int on) {
+    g_dump_on = on ? 1 : 0;
+    if (on) {
+        std::lock_guard<std::mutex> lk(g_mu);
+        ensure_pack();
+        nfls2_log("[dump] dumping each unique texture to %s/<hash>.png (hash = textures/hd_ui lookup hash)",
+                  g_dump_dir.c_str());
+    }
+    gcn_texture_cache_flush();  // already-cached textures are re-decoded and offered again
 }
 void nfls2_tex_install() {
     gcn_set_texture_replacer(replace);

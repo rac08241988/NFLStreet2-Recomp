@@ -33,6 +33,9 @@ Port menu (fast side panel; arrows/d-pad move, Left/Right/A change, B or Esc clo
                   mapping (e.g. the game's B prompt shows X).
   HD UI           On / Off (default Off). Needs a local textures\hd_ui pack next to the exe.
   Ray-Traced Lighting  Off (default) / Subtle / High. Built-in screen-space GI, not ReShade.
+  Display         Fullscreen (default) / Windowed. F11 / Alt+Enter also toggle; the choice is saved.
+  Dump Textures   Off (default) / On: writes each unique texture to textures\dumped\<hash>.png (same hash
+                  as textures\hd_ui; upscale and copy into textures\hd_ui, then HD UI: On).
   Output, Volume, Memory Card, Disc, Controllers: info / master volume.
   Settings are saved in saves\nfls2_settings.ini.
   Widescreen: use the game's own Options (16:9). The picture always fills the window (no black bars).
